@@ -24,10 +24,14 @@ from aiogram.exceptions import (
     TelegramNetworkError,
     TelegramServerError,
 )
+import aiohttp
+from urllib.parse import quote_plus
 from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultGif,
     InputSticker,
 )
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -77,6 +81,15 @@ FORCE_JOIN_LINK = os.getenv("FORCE_JOIN_LINK", "https://t.me/stickerclubs").stri
 
 # Owner contact
 OWNER_CONTACT = os.getenv("OWNER_CONTACT", "https://t.me/advikprakash").strip() or "https://t.me/advikprakash"
+
+# Auto-Watermark defaults (Style 3 = top_left compact tag)
+WATERMARK_ENABLED = os.getenv("WATERMARK_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+WATERMARK_TEXT = os.getenv("WATERMARK_TEXT", BRAND_TAG).strip() or BRAND_TAG
+WATERMARK_STYLE = os.getenv("WATERMARK_STYLE", "top_left").strip() or "top_left"
+
+# GIF / Meme Search API keys (Tenor v1 public demo key works out of the box; set your own for higher quota)
+TENOR_API_KEY = os.getenv("TENOR_API_KEY", "LIVDSRZULELA").strip()
+GIPHY_API_KEY = os.getenv("GIPHY_API_KEY", "").strip()
 
 # Optional Telegram custom emoji IDs for button icons (preserved intact)
 BUTTON_STYLES_ENABLED = True
@@ -129,14 +142,91 @@ FFPROBE = shutil.which("ffprobe")
 VIDEO_SEMAPHORE = asyncio.Semaphore(3)
 DOWNLOAD_SEMAPHORE = asyncio.Semaphore(8)
 UPLOAD_SEMAPHORE = asyncio.Semaphore(6)
-ADD_CONCURRENCY = 3
-CREATE_BATCH_SIZE = 50
+ADD_CONCURRENCY = 6
+CREATE_BATCH_SIZE = 20
+
+
+# ====================================================================
+# AUTO-WATERMARK ENGINE (STATIC + VIDEO STICKERS)
+# ====================================================================
+WATERMARK_STYLES = {
+    "top_left": "3. Compact Top-Left Tag",
+    "top_right_pill": "1. Top-Right Glass Pill",
+    "bottom_left": "2. Bottom-Left Outline",
+    "ghost": "4. Subtle Ghost Diagonal",
+}
+
+
+def build_watermark_overlay(
+    text: str,
+    style: str = "top_left",
+    size: int = STATIC_STICKER_SIZE,
+) -> Image.Image:
+    """Create a transparent RGBA watermark overlay of size x size."""
+    overlay = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    tag = (text or BRAND_TAG).strip()
+    if not tag:
+        return overlay
+
+    if style == "top_right_pill":
+        font = _load_font(max(14, int(size * 0.041)))
+        bbox = d.textbbox((0, 0), tag, font=font)
+        tw, th = int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
+        px, py = 14, 7
+        bw, bh = tw + px * 2, th + py * 2
+        x0, y0 = size - bw - 14, 14
+        d.rounded_rectangle(
+            [x0, y0, x0 + bw, y0 + bh],
+            radius=bh // 2,
+            fill=(15, 18, 28, 175),
+            outline=(255, 255, 255, 120),
+            width=2,
+        )
+        d.text((x0 + px - bbox[0], y0 + py - bbox[1]), tag, font=font, fill=(255, 255, 255, 240))
+    elif style == "bottom_left":
+        font = _load_font(max(14, int(size * 0.041)))
+        bbox = d.textbbox((0, 0), tag, font=font, stroke_width=3)
+        th = int(bbox[3] - bbox[1])
+        d.text(
+            (16 - bbox[0], size - th - 16 - bbox[1]),
+            tag,
+            font=font,
+            fill=(255, 255, 255, 225),
+            stroke_width=3,
+            stroke_fill=(0, 0, 0, 200),
+        )
+    elif style == "ghost":
+        font = _load_font(max(18, int(size * 0.055)))
+        bbox = d.textbbox((0, 0), tag, font=font, stroke_width=2)
+        tw, th = int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
+        d.text(
+            ((size - tw) // 2 - bbox[0], (size - th) // 2 - bbox[1]),
+            tag,
+            font=font,
+            fill=(255, 255, 255, 95),
+            stroke_width=2,
+            stroke_fill=(0, 0, 0, 75),
+        )
+        overlay = overlay.rotate(24, resample=Image.Resampling.BICUBIC)
+    else:  # default: "top_left" (Style 3 - Compact Top-Left Tag)
+        font = _load_font(max(13, int(size * 0.036)))
+        bbox = d.textbbox((0, 0), tag, font=font, stroke_width=3)
+        d.text(
+            (16 - bbox[0], 14 - bbox[1]),
+            tag,
+            font=font,
+            fill=(255, 255, 255, 232),
+            stroke_width=3,
+            stroke_fill=(0, 0, 0, 210),
+        )
+    return overlay
 
 
 # ====================================================================
 # STATIC IMAGE CONVERSION (HIGH QUALITY FOR STICKERS & CUSTOM EMOJIS)
 # ====================================================================
-def convert_image(input_path: str, output_dir: str, custom_emoji: bool = False) -> str:
+def convert_image(input_path: str, output_dir: str, custom_emoji: bool = False, wm_text: str | None = None, wm_style: str = 'top_left') -> str:
     """Convert an image into a crisp Telegram-compliant WebP sticker or 100x100 custom emoji."""
     os.makedirs(output_dir, exist_ok=True)
     target = CUSTOM_EMOJI_SIZE if custom_emoji else STATIC_STICKER_SIZE
@@ -157,6 +247,8 @@ def convert_image(input_path: str, output_dir: str, custom_emoji: bool = False) 
             canvas = Image.new("RGBA", (target, target), (0, 0, 0, 0))
             offset = ((target - image.width) // 2, (target - image.height) // 2)
             canvas.alpha_composite(image, offset)
+            if wm_text and not custom_emoji:
+                canvas = Image.alpha_composite(canvas, build_watermark_overlay(wm_text, wm_style, target))
 
             out = tempfile.NamedTemporaryFile(suffix=".webp", dir=output_dir, delete=False)
             temp_output = out.name
@@ -272,6 +364,8 @@ async def convert_video(
     custom_emoji: bool = False,
     start_sec: Optional[float] = None,
     speed_fit: bool = True,
+    wm_text: Optional[str] = None,
+    wm_style: str = "top_left",
 ) -> str:
     """Convert any video or GIF into a crisp Telegram VP9 WebM sticker or 100x100 custom emoji.
 
@@ -329,15 +423,36 @@ async def convert_video(
             (15, 48, "200K", "240K", "realtime", 8),
         ]
 
+    wm_png_path = None
+    if wm_text and not custom_emoji:
+        wm_png_path = os.path.join(output_dir, f"wm_{time.time_ns()}.png")
+        build_watermark_overlay(wm_text, wm_style, target).save(wm_png_path, "PNG")
+
     async def encode_tier(fps: int, crf: int, bitrate: str, maxrate: str, deadline: str, cpu_used: int):
-        cmd = [
-            ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
-            *seek_args,
-            "-i", input_path,
-            "-t", f"{MAX_VIDEO_DURATION:.2f}",
-            "-an", "-sn", "-dn",
-            "-vf", build_vf(fps),
-            "-c:v", "libvpx-vp9",
+        if wm_png_path:
+            fc = f"[0:v]{build_vf(fps)}[base];[base][1:v]overlay=0:0:format=auto,format=yuva420p[v]"
+            cmd = [
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                *seek_args,
+                "-i", input_path,
+                "-i", wm_png_path,
+                "-t", f"{MAX_VIDEO_DURATION:.2f}",
+                "-an", "-sn", "-dn",
+                "-filter_complex", fc,
+                "-map", "[v]",
+                "-c:v", "libvpx-vp9",
+            ]
+        else:
+            cmd = [
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                *seek_args,
+                "-i", input_path,
+                "-t", f"{MAX_VIDEO_DURATION:.2f}",
+                "-an", "-sn", "-dn",
+                "-vf", build_vf(fps),
+                "-c:v", "libvpx-vp9",
+            ]
+        cmd.extend([
             "-pix_fmt", "yuva420p",
             "-b:v", bitrate,
             "-maxrate", maxrate,
@@ -350,7 +465,7 @@ async def convert_video(
             "-auto-alt-ref", "0",
             "-metadata:s:v:0", "alpha_mode=1",
             "-f", "webm", output_path,
-        ]
+        ])
         process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -801,6 +916,9 @@ async def get_bot_config() -> dict:
         "auto_post": doc.get("auto_post", POST_CHANNEL.lower() not in {"off", "false", "0", "none", ""}),
         "collection_enabled": doc.get("collection_enabled", COLLECTION_ENABLED),
         "maintenance": doc.get("maintenance", False),
+        "watermark_enabled": doc.get("watermark_enabled", WATERMARK_ENABLED),
+        "watermark_text": doc.get("watermark_text", WATERMARK_TEXT),
+        "watermark_style": doc.get("watermark_style", WATERMARK_STYLE),
     }
     _BOT_CONFIG_CACHE = cfg
     return cfg
@@ -852,11 +970,16 @@ class AdminStates(StatesGroup):
     waiting_for_unban_user = State()
     waiting_for_lookup_user = State()
     waiting_for_fsub_channel = State()
+    waiting_for_wm_text = State()
     waiting_for_broadcast = State()
 
 
 class EmojiIDStates(StatesGroup):
     waiting_for_emoji_message = State()
+
+
+class GifSearchStates(StatesGroup):
+    waiting_for_query = State()
 
 
 # ====================================================================
@@ -1129,6 +1252,9 @@ def user_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [make_button(" Create / Clone Sticker Pack", "menu_create", STYLE_SUCCESS, EMOJI_STICKER or None)],
         [
+            make_button("🔎 Search GIFs / Memes", "menu_gif_search", STYLE_PRIMARY),
+        ],
+        [
             make_button("✍️ Text Sticker", "menu_text_sticker", STYLE_PRIMARY),
             make_button("🎨 Photo Effects", "menu_photo_fx", STYLE_PRIMARY),
         ],
@@ -1159,8 +1285,12 @@ def admin_keyboard(role: str):
     rows.extend([
         [make_button(" Create Sticker/Emoji Pack", "menu_create", STYLE_SUCCESS, EMOJI_STICKER or None)],
         [
-            make_button("✍️ Text Sticker", "menu_text_sticker", STYLE_PRIMARY),
+            make_button("🔎 Search GIFs / Memes", "menu_gif_search", STYLE_PRIMARY),
             make_button("📦 My Packs", "menu_my_packs", STYLE_PRIMARY),
+        ],
+        [
+            make_button("✍️ Text Sticker", "menu_text_sticker", STYLE_PRIMARY),
+            make_button("🎨 Photo Effects", "menu_photo_fx", STYLE_PRIMARY),
         ],
         [make_button(" Get Custom Emoji ID", "menu_emoji_id", STYLE_PRIMARY, EMOJI_CUSTOM or EMOJI_PREMIUM or None)],
     ])
@@ -1205,8 +1335,15 @@ async def settings_keyboard():
     post = "ON 📡" if cfg["auto_post"] else "OFF ❌"
     coll = "ON 🗂" if cfg["collection_enabled"] else "OFF ❌"
     maint = "ON 🔧" if cfg["maintenance"] else "OFF ✅"
+    wm_on = cfg.get("watermark_enabled", True)
+    wm_lbl = f"ON 🏷 ({cfg.get('watermark_style', 'top_left')})" if wm_on else "OFF ❌"
     return InlineKeyboardMarkup(inline_keyboard=[
         [make_button(f"Public Mode: {pub}", "cfg_toggle_public", STYLE_SUCCESS if cfg["public_mode"] else STYLE_DANGER)],
+        [make_button(f"Auto-Watermark: {wm_lbl}", "cfg_toggle_wm", STYLE_SUCCESS if wm_on else STYLE_DANGER)],
+        [
+            make_button("🎨 Watermark Style", "cfg_wm_style", STYLE_PRIMARY),
+            make_button("✏️ Watermark Text", "cfg_wm_text", STYLE_PRIMARY),
+        ],
         [make_button(f"Force Join ({cfg['force_join_channel']}): {fsub}", "cfg_toggle_fsub", STYLE_SUCCESS if cfg["force_join"] else STYLE_DANGER)],
         [make_button("📢 Change Force Join Channel", "cfg_set_fsub", STYLE_PRIMARY)],
         [make_button(f"Channel Auto-Post: {post}", "cfg_toggle_autopost", STYLE_SUCCESS if cfg["auto_post"] else STYLE_DANGER)],
@@ -1366,19 +1503,27 @@ FATAL_ERRORS = ("PEER_ID_INVALID", "USER_IS_BOT", "BOT_BLOCKED", "user not found
 PACK_FULL_ERRORS = ("STICKERS_TOO_MUCH", "STICKERSET_FULL")
 
 
-async def tg_call(factory, attempts: int = 6):
+async def tg_call(factory, attempts: int = 8):
+    """Run a Telegram request; flood waits never exhaust network retries."""
     delay = 2
-    for attempt in range(1, attempts + 1):
+    net_tries = 0
+    flood_tries = 0
+    while True:
         try:
             return await factory()
         except TelegramRetryAfter as exc:
-            await asyncio.sleep(exc.retry_after + 1)
-        except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError):
-            if attempt == attempts:
+            flood_tries += 1
+            if flood_tries > 15:
                 raise
+            wait_s = min(max(int(exc.retry_after), 1), 60) + 1
+            logger.info("Flood wait %ss (attempt %s)", wait_s, flood_tries)
+            await asyncio.sleep(wait_s)
+        except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError) as exc:
+            net_tries += 1
+            if net_tries >= attempts:
+                raise RuntimeError(f"Telegram network/server timeout after {net_tries} tries: {exc}") from exc
             await asyncio.sleep(delay)
-            delay = min(delay * 2, 30)
-    raise RuntimeError("Telegram did not respond after retries.")
+            delay = min(delay * 2, 20)
 
 
 def sticker_emoji(item) -> str:
@@ -1397,7 +1542,7 @@ def sticker_format_enum(kind: str):
 # ====================================================================
 # PER-ITEM ATTEMPT LADDER (SUPPORTS MIXED BATCHES + START TIMESTAMPS)
 # ====================================================================
-def build_attempts(item, index: int, source_type: str, sticker_type: str, temp_dir: str):
+def build_attempts(item, index: int, source_type: str, sticker_type: str, temp_dir: str, wm_text: str | None = None, wm_style: str = 'top_left'):
     """Build ordered conversion attempts for one queue entry.
 
     Queue entries may be:
@@ -1427,7 +1572,7 @@ def build_attempts(item, index: int, source_type: str, sticker_type: str, temp_d
         emoji = explicit_emoji or sticker_emoji(item)
         same_type = getattr(item, "type", "regular") == sticker_type
 
-        if same_type:
+        if same_type and not (wm_text and not custom_emoji):
             async def via_file_id():
                 return InputSticker(
                     sticker=item.file_id,
@@ -1450,13 +1595,13 @@ def build_attempts(item, index: int, source_type: str, sticker_type: str, temp_d
             src = await download()
             if kind == "static":
                 return InputSticker(
-                    sticker=FSInputFile(await asyncio.to_thread(convert_image, src, temp_dir, custom_emoji)),
+                    sticker=FSInputFile(await asyncio.to_thread(convert_image, src, temp_dir, custom_emoji, wm_text, wm_style)),
                     format=StickerFormat.STATIC,
                     emoji_list=[emoji_value],
                 )
             if kind == "video":
                 return InputSticker(
-                    sticker=FSInputFile(await convert_video(src, temp_dir, custom_emoji)),
+                    sticker=FSInputFile(await convert_video(src, temp_dir, custom_emoji, wm_text=wm_text, wm_style=wm_style)),
                     format=StickerFormat.VIDEO,
                     emoji_list=[emoji_value],
                 )
@@ -1493,7 +1638,7 @@ def build_attempts(item, index: int, source_type: str, sticker_type: str, temp_d
     async def from_file():
         if ext in IMAGE_EXTS:
             return InputSticker(
-                sticker=FSInputFile(await asyncio.to_thread(convert_image, path, temp_dir, custom_emoji)),
+                sticker=FSInputFile(await asyncio.to_thread(convert_image, path, temp_dir, custom_emoji, wm_text, wm_style)),
                 format=StickerFormat.STATIC,
                 emoji_list=[use_emoji],
             )
@@ -1511,7 +1656,7 @@ def build_attempts(item, index: int, source_type: str, sticker_type: str, temp_d
             )
         if ext in VIDEO_EXTS:
             out_webm = await convert_video(
-                path, temp_dir, custom_emoji=custom_emoji, start_sec=start_sec
+                path, temp_dir, custom_emoji=custom_emoji, start_sec=start_sec, wm_text=wm_text, wm_style=wm_style
             )
             return InputSticker(
                 sticker=FSInputFile(out_webm),
@@ -1654,6 +1799,21 @@ async def cmd_start(message: types.Message, state: FSMContext):
         return
     role = await get_role(message.from_user.id, message.from_user.username)
     await state.clear()
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1 and parts[1].startswith("gif_"):
+        gid = parts[1].removeprefix("gif_")
+        item = _GIF_CACHE.get(gid)
+        if item:
+            await message.answer_animation(
+                animation=item["gif_url"],
+                caption="🎬 Convert this GIF directly into a Sticker or Custom Emoji pack:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [make_button("📦 Make New Sticker Pack", f"gif_pack:regular:{gid}", STYLE_SUCCESS)],
+                    [make_button("💎 Make Custom Emoji Pack", f"gif_pack:custom_emoji:{gid}", STYLE_PRIMARY)],
+                    [make_button("➕ Add to My Last Pack", f"gif_addlast:{gid}", STYLE_SUCCESS)],
+                ]),
+            )
+            return
     await message.answer(
         "✨ <b>ELITE STICKER &amp; EMOJI CREATOR</b>\n\n"
         "Create your own Sticker or Custom Emoji packs, clone existing packs, "
@@ -1892,6 +2052,23 @@ async def settings_callbacks(callback: types.CallbackQuery, state: FSMContext):
         await update_bot_config(collection_enabled=not cfg["collection_enabled"])
     elif action == "toggle_maint":
         await update_bot_config(maintenance=not cfg["maintenance"])
+    elif action == "toggle_wm":
+        await update_bot_config(watermark_enabled=not cfg.get("watermark_enabled", True))
+    elif action == "wm_style":
+        styles = list(WATERMARK_STYLES.keys())
+        cur = cfg.get("watermark_style", "top_left")
+        nxt = styles[(styles.index(cur) + 1) % len(styles)] if cur in styles else "top_left"
+        await update_bot_config(watermark_style=nxt)
+    elif action == "wm_text":
+        await state.set_state(AdminStates.waiting_for_wm_text)
+        await callback.message.answer(
+            f"✏️ Current watermark text: <code>{html.escape(cfg.get('watermark_text', BRAND_TAG))}</code>\n\n"
+            "Send the new watermark text (max 24 chars):",
+            parse_mode="HTML",
+            reply_markup=cancel_keyboard(),
+        )
+        await callback.answer()
+        return
     elif action == "set_fsub":
         await state.set_state(AdminStates.waiting_for_fsub_channel)
         await callback.message.answer(
@@ -2078,6 +2255,24 @@ async def handle_set_fsub(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer(
         f"✅ Force Join channel updated to <b>{html.escape(chan)}</b>\nLink: {html.escape(link)}",
+        parse_mode="HTML",
+        reply_markup=await settings_keyboard(),
+    )
+
+
+@dp.message(AdminStates.waiting_for_wm_text, F.text)
+async def handle_set_wm_text(message: types.Message, state: FSMContext):
+    if message.from_user.id != OWNER_ID:
+        await state.clear()
+        return
+    txt = message.text.strip()[:24]
+    if not txt:
+        await message.answer("❌ Send a non-empty watermark text.")
+        return
+    await update_bot_config(watermark_text=txt)
+    await state.clear()
+    await message.answer(
+        f"✅ Watermark text updated to <code>{html.escape(txt)}</code>",
         parse_mode="HTML",
         reply_markup=await settings_keyboard(),
     )
@@ -2424,10 +2619,12 @@ async def _prepare_input_sticker(
     sticker_type: str,
     temp_dir: str,
     user_id: int,
+    wm_text: str | None = None,
+    wm_style: str = "top_left",
 ):
     """Prepare one item (parallel download/convert/upload) returning (index, InputSticker | None, reused, error)."""
     last_reason = "unknown"
-    for label, build in build_attempts(item, index, source_type, sticker_type, temp_dir):
+    for label, build in build_attempts(item, index, source_type, sticker_type, temp_dir, wm_text=wm_text, wm_style=wm_style):
         try:
             inp = await build()
             if isinstance(inp.sticker, FSInputFile):
@@ -2484,6 +2681,9 @@ async def run_clone(message: types.Message, state: FSMContext):
         total = len(items)
 
         # ---- PHASE 1: Parallel download, conversion & file pre-upload ----
+        cfg = await get_bot_config()
+        use_wm_text = cfg.get("watermark_text", WATERMARK_TEXT) if (cfg.get("watermark_enabled", True) and sticker_type == "regular") else None
+        use_wm_style = cfg.get("watermark_style", WATERMARK_STYLE)
         prep_sem = asyncio.Semaphore(6)
         prepared_count = 0
         last_update = 0.0
@@ -2492,7 +2692,8 @@ async def run_clone(message: types.Message, state: FSMContext):
             nonlocal prepared_count, last_update
             async with prep_sem:
                 res = await _prepare_input_sticker(
-                    raw_item, idx, source_type, sticker_type, temp_dir, user_id
+                    raw_item, idx, source_type, sticker_type, temp_dir, user_id,
+                    wm_text=use_wm_text, wm_style=use_wm_style,
                 )
             prepared_count += 1
             now_t = time.time()
@@ -2565,6 +2766,9 @@ async def run_clone(message: types.Message, state: FSMContext):
                             "Open the bot in private chat, press Start, then try again."
                         ) from exc
                     logger.info("Batch create rejected (%s), falling back to item-by-item", exc)
+                    break
+                except Exception as exc:
+                    logger.warning("Batch create hit %s, falling back to item-by-item", exc)
                     break
 
             pack = None
@@ -2854,7 +3058,10 @@ async def pack_add_receive_media(message: types.Message, state: FSMContext):
         added_now = 0
         last_err = ""
         for idx, entry in enumerate(items_to_add, 1):
-            for label, build in build_attempts(entry, idx, "batch", stype, temp_dir):
+            cfg = await get_bot_config()
+            wm_t = cfg.get("watermark_text", WATERMARK_TEXT) if (cfg.get("watermark_enabled", True) and stype == "regular") else None
+            wm_s = cfg.get("watermark_style", WATERMARK_STYLE)
+            for label, build in build_attempts(entry, idx, "batch", stype, temp_dir, wm_text=wm_t, wm_style=wm_s):
                 try:
                     input_sticker = await build()
                     await tg_call(lambda: bot.add_sticker_to_set(
@@ -3167,6 +3374,284 @@ async def photo_fx_render(callback: types.CallbackQuery, state: FSMContext):
     except Exception as exc:
         await callback.message.answer(f"❌ Effect failed: {str(exc)[:300]}")
     await callback.answer()
+
+
+
+# ====================================================================
+# EXTRA FEATURE 3: GIF / MEME SEARCH (IN-CHAT + INLINE) & DIRECT-TO-PACK
+# ====================================================================
+_GIF_CACHE: dict[str, dict] = {}
+
+
+async def search_gifs_api(query: str, limit: int = 12) -> list[dict]:
+    """Search trending/keyword GIFs via Tenor (or Giphy if configured)."""
+    q = (query or "").strip()
+    results: list[dict] = []
+    timeout = aiohttp.ClientTimeout(total=12)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        # 1. Try Giphy if user supplied GIPHY_API_KEY
+        if GIPHY_API_KEY:
+            try:
+                endpoint = "search" if q else "trending"
+                url = f"https://api.giphy.com/v1/gifs/{endpoint}?api_key={GIPHY_API_KEY}&limit={limit}&rating=pg-13"
+                if q:
+                    url += f"&q={quote_plus(q)}"
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        for item in data.get("data", []):
+                            imgs = item.get("images", {})
+                            gif_url = (imgs.get("downsized") or imgs.get("original") or {}).get("url")
+                            mp4_url = (imgs.get("original_mp4") or imgs.get("downsized_small") or {}).get("mp4") or gif_url
+                            thumb = (imgs.get("fixed_width_small_still") or imgs.get("fixed_width_still") or {}).get("url") or gif_url
+                            if gif_url:
+                                results.append({
+                                    "id": str(item.get("id", time.time_ns())),
+                                    "title": item.get("title") or q or "GIF",
+                                    "gif_url": gif_url,
+                                    "media_url": mp4_url or gif_url,
+                                    "thumb_url": thumb,
+                                })
+                        if results:
+                            return results
+            except Exception as exc:
+                logger.warning("Giphy search failed: %s", exc)
+
+        # 2. Tenor API (public demo key works out of the box)
+        try:
+            endpoint = "search" if q else "trending"
+            url = f"https://g.tenor.com/v1/{endpoint}?key={TENOR_API_KEY}&limit={limit}&media_filter=minimal"
+            if q:
+                url += f"&q={quote_plus(q)}"
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    for item in data.get("results", []):
+                        media_list = item.get("media") or []
+                        if not media_list:
+                            continue
+                        m = media_list[0]
+                        gif_url = (m.get("tinygif") or m.get("gif") or {}).get("url")
+                        mp4_url = (m.get("mp4") or m.get("tinymp4") or m.get("gif") or {}).get("url") or gif_url
+                        thumb = (m.get("tinygif") or {}).get("preview") or gif_url
+                        if gif_url:
+                            results.append({
+                                "id": str(item.get("id", time.time_ns())),
+                                "title": item.get("content_description") or q or "GIF",
+                                "gif_url": gif_url,
+                                "media_url": mp4_url,
+                                "thumb_url": thumb,
+                            })
+        except Exception as exc:
+            logger.warning("Tenor search failed: %s", exc)
+    return results
+
+
+async def _download_url_to_file(url: str, dest: str) -> str:
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                raise ValueError(f"Download failed (HTTP {resp.status})")
+            with open(dest, "wb") as f:
+                async for chunk in resp.content.iter_chunked(65536):
+                    f.write(chunk)
+    return dest
+
+
+def _gif_browser_kb(items: list[dict], idx: int, query: str) -> InlineKeyboardMarkup:
+    item = items[idx]
+    gid = item["id"]
+    _GIF_CACHE[gid] = item
+    if len(_GIF_CACHE) > 200:
+        _GIF_CACHE.pop(next(iter(_GIF_CACHE)))
+    nav = []
+    if idx > 0:
+        nav.append(make_button("⬅️ Prev", f"gif_nav:{idx - 1}", STYLE_PRIMARY))
+    nav.append(make_button(f"{idx + 1}/{len(items)}", "gif_noop", STYLE_PRIMARY))
+    if idx < len(items) - 1:
+        nav.append(make_button("Next ➡️", f"gif_nav:{idx + 1}", STYLE_PRIMARY))
+    return InlineKeyboardMarkup(inline_keyboard=[
+        nav,
+        [make_button("📦 Make New Sticker Pack", f"gif_pack:regular:{gid}", STYLE_SUCCESS)],
+        [make_button("💎 Make Custom Emoji Pack", f"gif_pack:custom_emoji:{gid}", STYLE_PRIMARY)],
+        [make_button("➕ Add to My Last Pack", f"gif_addlast:{gid}", STYLE_SUCCESS)],
+        [
+            make_button("🔎 New Search", "menu_gif_search", STYLE_PRIMARY),
+            make_button("🏠 Menu", "back_panel", STYLE_DANGER),
+        ],
+    ])
+
+
+@dp.callback_query(F.data == "menu_gif_search")
+async def menu_gif_search(callback: types.CallbackQuery, state: FSMContext):
+    if not await guard_access(callback):
+        return
+    await _cleanup_state_temp(state)
+    await state.set_state(GifSearchStates.waiting_for_query)
+    bot_info = await tg_call(bot.get_me)
+    await callback.message.answer(
+        "🔎 <b>GIF &amp; Meme Search → Direct-to-Pack</b>\n\n"
+        "Send any keyword (e.g. <code>cat</code>, <code>anime kiss</code>, <code>crying</code>) "
+        "or send <code>trending</code>!\n\n"
+        f"💡 <i>Inline tip: type <code>@{bot_info.username} cat</code> in any chat to search GIFs anywhere.</i>",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.message(GifSearchStates.waiting_for_query, F.text)
+async def gif_search_run(message: types.Message, state: FSMContext):
+    if not await guard_access(message):
+        return
+    q = "" if message.text.strip().lower() == "trending" else message.text.strip()
+    wait_msg = await message.answer("🔎 Searching GIFs...")
+    items = await search_gifs_api(q, limit=12)
+    if not items:
+        await wait_msg.edit_text("❌ No GIFs found. Try another keyword!", reply_markup=cancel_keyboard())
+        return
+    await state.update_data(gif_results=items, gif_query=q or "trending")
+    await wait_msg.delete()
+    first = items[0]
+    await message.answer_animation(
+        animation=first["gif_url"],
+        caption=f"🔎 <b>{html.escape(q or 'Trending')}</b> — 1/{len(items)}\nTap below to convert directly into a Sticker or Custom Emoji!",
+        parse_mode="HTML",
+        reply_markup=_gif_browser_kb(items, 0, q),
+    )
+
+
+@dp.callback_query(F.data == "gif_noop")
+async def gif_noop(callback: types.CallbackQuery):
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("gif_nav:"))
+async def gif_nav(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    items = data.get("gif_results") or []
+    query = data.get("gif_query") or "GIF"
+    idx = int(callback.data.split(":", 1)[1])
+    if not items or idx < 0 or idx >= len(items):
+        await callback.answer("Search expired, tap New Search.", show_alert=True)
+        return
+    cur = items[idx]
+    try:
+        await callback.message.answer_animation(
+            animation=cur["gif_url"],
+            caption=f"🔎 <b>{html.escape(query)}</b> — {idx + 1}/{len(items)}",
+            parse_mode="HTML",
+            reply_markup=_gif_browser_kb(items, idx, query),
+        )
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+    except Exception as exc:
+        await callback.answer(f"Preview error: {str(exc)[:80]}", show_alert=True)
+        return
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("gif_pack:"))
+async def gif_to_new_pack(callback: types.CallbackQuery, state: FSMContext):
+    if not await guard_access(callback):
+        return
+    _, stype, gid = callback.data.split(":", 2)
+    item = _GIF_CACHE.get(gid)
+    if not item:
+        await callback.answer("GIF expired — please search again.", show_alert=True)
+        return
+    temp_dir = tempfile.mkdtemp(prefix="elite_creator_")
+    ext = ".mp4" if ".mp4" in item["media_url"].lower() else ".gif"
+    dest = os.path.join(temp_dir, f"gif_{time.time_ns()}{ext}")
+    await callback.answer("Downloading GIF...")
+    try:
+        await _download_url_to_file(item["media_url"], dest)
+    except Exception as exc:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        await callback.message.answer(f"❌ Download failed: {str(exc)[:200]}")
+        return
+
+    await state.set_state(CloneStates.waiting_for_title)
+    await state.update_data(
+        original_stickers=[{"path": dest}],
+        source_type="batch",
+        sticker_type=stype,
+        temp_dir=temp_dir,
+    )
+    await callback.message.answer(
+        f"📝 Send a name for your new pack (saved as <b>name{html.escape(TITLE_SUFFIX)}</b>):",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard(),
+    )
+
+
+@dp.callback_query(F.data.startswith("gif_addlast:"))
+async def gif_add_to_last_pack(callback: types.CallbackQuery):
+    if not await guard_access(callback):
+        return
+    gid = callback.data.split(":", 1)[1]
+    item = _GIF_CACHE.get(gid)
+    if not item:
+        await callback.answer("GIF expired — please search again.", show_alert=True)
+        return
+    doc = await packs_col.find_one({"user_id": callback.from_user.id}, sort=[("updated_at", -1)])
+    if not doc:
+        await callback.answer("You have no pack yet — tap Make New Sticker Pack!", show_alert=True)
+        return
+    await callback.answer("Converting & adding...")
+    status = await callback.message.answer(f"⚡ Converting GIF & adding to <b>{html.escape(doc['title'])}</b>...", parse_mode="HTML")
+    temp_dir = tempfile.mkdtemp(prefix="elite_creator_")
+    try:
+        ext = ".mp4" if ".mp4" in item["media_url"].lower() else ".gif"
+        dest = os.path.join(temp_dir, f"gif_{time.time_ns()}{ext}")
+        await _download_url_to_file(item["media_url"], dest)
+        stype = doc.get("sticker_type", "regular")
+        cfg = await get_bot_config()
+        wm_t = cfg.get("watermark_text", WATERMARK_TEXT) if (cfg.get("watermark_enabled", True) and stype == "regular") else None
+        wm_s = cfg.get("watermark_style", WATERMARK_STYLE)
+        webm_path = await convert_video(dest, temp_dir, custom_emoji=(stype == "custom_emoji"), wm_text=wm_t, wm_style=wm_s)
+        inp = InputSticker(sticker=FSInputFile(webm_path), format=StickerFormat.VIDEO, emoji_list=[DEFAULT_EMOJI])
+        await tg_call(lambda: bot.add_sticker_to_set(user_id=callback.from_user.id, name=doc["name"], sticker=inp))
+        real = await tg_call(lambda: bot.get_sticker_set(name=doc["name"]))
+        await packs_col.update_one({"name": doc["name"]}, {"$set": {"count": len(real.stickers), "updated_at": int(time.time())}})
+        url = pack_url_for(doc["name"], stype)
+        await status.edit_text(
+            f"✅ Added GIF to <b>{html.escape(doc['title'])}</b> ({len(real.stickers)} items)!\n🔗 {url}",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        await status.edit_text(f"❌ Failed to add GIF: {str(exc)[:300]}")
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@dp.inline_query()
+async def inline_gif_search(inline_query: InlineQuery):
+    """Inline mode: type @BotUsername <query> in any chat to search & send GIFs."""
+    q = (inline_query.query or "").strip()
+    items = await search_gifs_api(q, limit=15)
+    bot_info = await tg_call(bot.get_me)
+    results = []
+    for item in items:
+        gid = item["id"]
+        _GIF_CACHE[gid] = item
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            make_button("➕ Make Sticker Pack", url=f"https://t.me/{bot_info.username}?start=gif_{gid}", style=STYLE_SUCCESS)
+        ]])
+        results.append(
+            InlineQueryResultGif(
+                id=gid[:64],
+                gif_url=item["gif_url"],
+                thumbnail_url=item["thumb_url"],
+                title=item["title"][:64],
+                reply_markup=kb,
+            )
+        )
+    await inline_query.answer(results, cache_time=60, is_personal=False)
 
 
 # ====================================================================
