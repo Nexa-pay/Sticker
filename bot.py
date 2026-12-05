@@ -91,6 +91,16 @@ WATERMARK_STYLE = os.getenv("WATERMARK_STYLE", "top_left").strip() or "top_left"
 TENOR_API_KEY = os.getenv("TENOR_API_KEY", "LIVDSRZULELA").strip()
 GIPHY_API_KEY = os.getenv("GIPHY_API_KEY", "").strip()
 
+# NSFW Shield defaults (local AI via NudeNet + keyword filter + auto-ban on 3 strikes)
+NSFW_GUARD_ENABLED = os.getenv("NSFW_GUARD_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+NSFW_THRESHOLD = float(os.getenv("NSFW_THRESHOLD", "0.55"))
+NSFW_AUTO_BAN_STRIKES = int(os.getenv("NSFW_AUTO_BAN_STRIKES", "3"))
+
+try:
+    from nudenet import NudeDetector as _NudeDetector
+except ImportError:
+    _NudeDetector = None
+
 # Optional Telegram custom emoji IDs for button icons (preserved intact)
 BUTTON_STYLES_ENABLED = True
 EMOJI_PREMIUM = os.getenv("EMOJI_PREMIUM", "").strip()
@@ -144,6 +154,157 @@ DOWNLOAD_SEMAPHORE = asyncio.Semaphore(8)
 UPLOAD_SEMAPHORE = asyncio.Semaphore(6)
 ADD_CONCURRENCY = 6
 CREATE_BATCH_SIZE = 20
+
+
+# ====================================================================
+# NSFW SHIELD (LOCAL AI NUDENET + KEYWORD FILTER + AUTO-STRIKE)
+# ====================================================================
+_NUDE_DETECTOR_INSTANCE = None
+_NSFW_EXPLICIT_CLASSES = {
+    "FEMALE_GENITALIA_EXPOSED",
+    "MALE_GENITALIA_EXPOSED",
+    "FEMALE_BREAST_EXPOSED",
+    "ANUS_EXPOSED",
+    "BUTTOCKS_EXPOSED",
+}
+
+_NSFW_WORD_RE = re.compile(
+    r"\b("
+    r"nsfw|porn|porno|xxx|hentai|nude|nudes|naked|boobs|tits|pussy|dick|cock|penis|vagina|"
+    r"cum|jizz|blowjob|handjob|milf|bdsm|fetish|ecchi|r18|18\+|onlyfans|sex|sexy\s*nude|"
+    r"fuck|fucking|anal|orgasm|erotic|lewd|ahegao|rule34|r34|yiff|futa|chut|lund|randi|chudai"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _get_nude_detector():
+    global _NUDE_DETECTOR_INSTANCE
+    if _NudeDetector is None:
+        return None
+    if _NUDE_DETECTOR_INSTANCE is None:
+        logger.info("Loading local NudeNet ONNX model for NSFW Shield...")
+        _NUDE_DETECTOR_INSTANCE = _NudeDetector()
+        logger.info("NudeNet NSFW Shield ready.")
+    return _NUDE_DETECTOR_INSTANCE
+
+
+def has_nsfw_keywords(text: str | None) -> str | None:
+    if not text:
+        return None
+    m = _NSFW_WORD_RE.search(text)
+    return m.group(0) if m else None
+
+
+def _scan_image_file_sync(image_path: str, threshold: float = NSFW_THRESHOLD) -> tuple[bool, str]:
+    """Run local NudeNet ONNX detection on a single image file."""
+    detector = _get_nude_detector()
+    if detector is None or not os.path.isfile(image_path):
+        return False, ""
+    scan_path = image_path
+    tmp_jpg = None
+    try:
+        # Convert WebP/RGBA to temporary RGB JPEG for fastest, cleanest NudeNet inference
+        if not image_path.lower().endswith((".jpg", ".jpeg")):
+            with Image.open(image_path) as im:
+                rgb = Image.new("RGB", im.size, (255, 255, 255))
+                im_rgba = im.convert("RGBA")
+                rgb.paste(im_rgba, mask=im_rgba.split()[3])
+                tmp_jpg = image_path + ".nsfw_scan.jpg"
+                rgb.save(tmp_jpg, "JPEG", quality=85)
+                scan_path = tmp_jpg
+        detections = detector.detect(scan_path) or []
+        for det in detections:
+            cls = det.get("class", "")
+            score = float(det.get("score", 0.0))
+            if cls in _NSFW_EXPLICIT_CLASSES and score >= threshold:
+                return True, f"{cls} ({score:.0%})"
+        return False, ""
+    except Exception as exc:
+        logger.warning("NSFW image scan skipped for %s: %s", image_path, exc)
+        return False, ""
+    finally:
+        if tmp_jpg and os.path.isfile(tmp_jpg):
+            try:
+                os.unlink(tmp_jpg)
+            except OSError:
+                pass
+
+
+async def is_media_nsfw(path: str, temp_dir: str) -> tuple[bool, str]:
+    """Scan an image or video/GIF file (extracting up to 3 frames for video) for NSFW content."""
+    if _NudeDetector is None or not os.path.isfile(path):
+        return False, ""
+    ext = Path(path).suffix.lower()
+    if ext in IMAGE_EXTS:
+        return await asyncio.to_thread(_scan_image_file_sync, path, NSFW_THRESHOLD)
+    if ext in VIDEO_EXTS:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return False, ""
+        dur = await probe_duration(path)
+        timestamps = [0.2] if dur <= 1.0 else [0.2, dur * 0.5, max(dur - 0.3, 0.3)]
+        for idx, ts in enumerate(timestamps):
+            frame = os.path.join(temp_dir, f"nsfw_f_{idx}_{time.time_ns()}.jpg")
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", f"{ts:.2f}", "-i", path, "-frames:v", "1", frame,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=20)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+                continue
+            if os.path.isfile(frame) and os.path.getsize(frame) > 0:
+                flagged, reason = await asyncio.to_thread(_scan_image_file_sync, frame, NSFW_THRESHOLD)
+                try:
+                    os.unlink(frame)
+                except OSError:
+                    pass
+                if flagged:
+                    return True, reason
+    return False, ""
+
+
+async def record_nsfw_strike(user: types.User, detail: str) -> tuple[int, bool]:
+    """Increment user's NSFW strike count, auto-ban at threshold, and alert Owner."""
+    if user.id == OWNER_ID:
+        return 0, False
+    res = await users_col.find_one_and_update(
+        {"user_id": user.id},
+        {"$inc": {"nsfw_strikes": 1}},
+        upsert=True,
+        return_document=True,
+    )
+    strikes = int((res or {}).get("nsfw_strikes", 1))
+    auto_banned = False
+    if strikes >= NSFW_AUTO_BAN_STRIKES:
+        auto_banned = True
+        await users_col.update_one(
+            {"user_id": user.id},
+            {"$set": {"banned": True, "ban_reason": f"Auto-banned: NSFW content ({strikes} strikes)"}},
+        )
+    # Alert owner with 1-tap Ban button
+    try:
+        uname = f"@{user.username}" if user.username else "no username"
+        status_note = "🚫 AUTO-BANNED" if auto_banned else f"⚠️ Strike {strikes}/{NSFW_AUTO_BAN_STRIKES}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            make_button(f"🚫 Ban {user.id}", f"quick_ban:{user.id}", STYLE_DANGER)
+        ]]) if not auto_banned else None
+        await bot.send_message(
+            OWNER_ID,
+            f"🛡 <b>NSFW Shield Blocked Attempt</b>\n\n"
+            f"👤 User: <code>{user.id}</code> ({html.escape(uname)})\n"
+            f"🔎 Trigger: <code>{html.escape(detail)}</code>\n"
+            f"⚖️ Action: <b>{status_note}</b>",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+    except Exception:
+        pass
+    return strikes, auto_banned
 
 
 # ====================================================================
@@ -919,6 +1080,7 @@ async def get_bot_config() -> dict:
         "watermark_enabled": doc.get("watermark_enabled", WATERMARK_ENABLED),
         "watermark_text": doc.get("watermark_text", WATERMARK_TEXT),
         "watermark_style": doc.get("watermark_style", WATERMARK_STYLE),
+        "nsfw_guard": doc.get("nsfw_guard", NSFW_GUARD_ENABLED),
     }
     _BOT_CONFIG_CACHE = cfg
     return cfg
@@ -1339,6 +1501,7 @@ async def settings_keyboard():
     wm_lbl = f"ON 🏷 ({cfg.get('watermark_style', 'top_left')})" if wm_on else "OFF ❌"
     return InlineKeyboardMarkup(inline_keyboard=[
         [make_button(f"Public Mode: {pub}", "cfg_toggle_public", STYLE_SUCCESS if cfg["public_mode"] else STYLE_DANGER)],
+        [make_button(f"NSFW Shield: {'ON 🛡' if cfg.get('nsfw_guard', True) else 'OFF ❌'}", "cfg_toggle_nsfw", STYLE_SUCCESS if cfg.get('nsfw_guard', True) else STYLE_DANGER)],
         [make_button(f"Auto-Watermark: {wm_lbl}", "cfg_toggle_wm", STYLE_SUCCESS if wm_on else STYLE_DANGER)],
         [
             make_button("🎨 Watermark Style", "cfg_wm_style", STYLE_PRIMARY),
@@ -2033,6 +2196,27 @@ async def admin_callbacks(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+@dp.callback_query(F.data.startswith("quick_ban:"))
+async def cb_quick_ban(callback: types.CallbackQuery):
+    if not await is_staff(callback.from_user.id, callback.from_user.username):
+        await callback.answer("Access denied.", show_alert=True)
+        return
+    uid = int(callback.data.split(":", 1)[1])
+    if uid == OWNER_ID:
+        await callback.answer("Cannot ban owner.", show_alert=True)
+        return
+    await users_col.update_one(
+        {"user_id": uid},
+        {"$set": {"banned": True, "ban_reason": "NSFW violation (Owner quick-ban)"}},
+        upsert=True,
+    )
+    await callback.answer(f"🚫 Banned {uid}!", show_alert=True)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+
 @dp.callback_query(F.data.startswith("cfg_"))
 async def settings_callbacks(callback: types.CallbackQuery, state: FSMContext):
     role = await get_role(callback.from_user.id, callback.from_user.username)
@@ -2052,6 +2236,8 @@ async def settings_callbacks(callback: types.CallbackQuery, state: FSMContext):
         await update_bot_config(collection_enabled=not cfg["collection_enabled"])
     elif action == "toggle_maint":
         await update_bot_config(maintenance=not cfg["maintenance"])
+    elif action == "toggle_nsfw":
+        await update_bot_config(nsfw_guard=not cfg.get("nsfw_guard", True))
     elif action == "toggle_wm":
         await update_bot_config(watermark_enabled=not cfg.get("watermark_enabled", True))
     elif action == "wm_style":
@@ -2421,6 +2607,41 @@ async def process_first_source(message: types.Message, state: FSMContext):
             stickers = sticker_set.stickers
             if not stickers:
                 raise ValueError("The sticker set is empty.")
+            cfg = await get_bot_config()
+            if cfg.get("nsfw_guard", True) and not await is_staff(message.from_user.id, message.from_user.username):
+                bad_kw = has_nsfw_keywords(f"{sticker_set.title} {set_name}")
+                if bad_kw:
+                    strikes, banned_now = await record_nsfw_strike(message.from_user, f"pack name/title: {bad_kw}")
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    await status.edit_text(
+                        "🚫 <b>Blocked: NSFW pack detected.</b>\n"
+                        + ("You have been auto-banned." if banned_now else f"Warning {strikes}/{NSFW_AUTO_BAN_STRIKES}."),
+                        parse_mode="HTML",
+                    )
+                    return
+                # Visual scan of up to 4 sampled stickers from the pack
+                sample_idxs = sorted(set([0, len(stickers) // 3, (2 * len(stickers)) // 3, len(stickers) - 1]))
+                for si in sample_idxs:
+                    st = stickers[si]
+                    kind_s = media_kind_from_sticker(st)
+                    if kind_s == "animated":
+                        continue
+                    ext_s = ".webm" if kind_s == "video" else ".webp"
+                    probe_p = os.path.join(temp_dir, f"probe_{si}{ext_s}")
+                    try:
+                        await download_telegram_file(st.file_id, probe_p)
+                        flagged, reason = await is_media_nsfw(probe_p, temp_dir)
+                        if flagged:
+                            strikes, banned_now = await record_nsfw_strike(message.from_user, f"pack visual: {reason}")
+                            shutil.rmtree(temp_dir, ignore_errors=True)
+                            await status.edit_text(
+                                "🚫 <b>Blocked: NSFW visual content detected in this pack.</b>\n"
+                                + ("You have been auto-banned." if banned_now else f"Warning {strikes}/{NSFW_AUTO_BAN_STRIKES}."),
+                                parse_mode="HTML",
+                            )
+                            return
+                    except Exception:
+                        pass
             await state.update_data(
                 original_stickers=stickers,
                 source_type="pack",
@@ -2491,6 +2712,18 @@ async def process_first_source(message: types.Message, state: FSMContext):
 
         # 4. Direct photo / video / GIF / TGS -> queue into multi-item batch collector!
         path, media_kind = await save_message_media(message, temp_dir)
+        cfg = await get_bot_config()
+        if cfg.get("nsfw_guard", True) and not await is_staff(message.from_user.id, message.from_user.username):
+            flagged, reason = await is_media_nsfw(path, temp_dir)
+            if flagged:
+                strikes, banned_now = await record_nsfw_strike(message.from_user, f"upload: {reason}")
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                await status.edit_text(
+                    "🚫 <b>Blocked: NSFW content is not allowed.</b>\n"
+                    + ("You have been auto-banned." if banned_now else f"Warning {strikes}/{NSFW_AUTO_BAN_STRIKES}."),
+                    parse_mode="HTML",
+                )
+                return
         start_sec = parse_start_seconds(message.caption) if media_kind == "video" else None
         queue = [{"path": path, "start_sec": start_sec}]
         await state.update_data(
@@ -2544,6 +2777,17 @@ async def process_additional_batch_media(message: types.Message, state: FSMConte
                         queue.append({"path": p})
                     added_label = f"{len(paths)} ZIP item(s)"
                 else:
+                    cfg = await get_bot_config()
+                    if cfg.get("nsfw_guard", True) and not await is_staff(message.from_user.id, message.from_user.username):
+                        flagged, reason = await is_media_nsfw(path, temp_dir)
+                        if flagged:
+                            strikes, banned_now = await record_nsfw_strike(message.from_user, f"batch upload: {reason}")
+                            await message.answer(
+                                "🚫 <b>Blocked: NSFW item rejected.</b>\n"
+                                + ("You have been auto-banned." if banned_now else f"Warning {strikes}/{NSFW_AUTO_BAN_STRIKES}."),
+                                parse_mode="HTML",
+                            )
+                            return
                     start_sec = parse_start_seconds(message.caption) if media_kind == "video" else None
                     queue.append({"path": path, "start_sec": start_sec})
                     added_label = media_kind.title()
@@ -2596,6 +2840,18 @@ async def select_pack_type(callback: types.CallbackQuery, state: FSMContext):
 @dp.message(CloneStates.waiting_for_title, F.text)
 async def process_title(message: types.Message, state: FSMContext):
     raw = strip_brand(message.text)
+    cfg = await get_bot_config()
+    if cfg.get("nsfw_guard", True) and not await is_staff(message.from_user.id, message.from_user.username):
+        bad_kw = has_nsfw_keywords(raw)
+        if bad_kw:
+            strikes, banned_now = await record_nsfw_strike(message.from_user, f"pack title: {bad_kw}")
+            await _cleanup_state_temp(state)
+            await message.answer(
+                "🚫 <b>NSFW content is strictly prohibited.</b>\n"
+                + ("You have been auto-banned." if banned_now else f"Warning {strikes}/{NSFW_AUTO_BAN_STRIKES}."),
+                parse_mode="HTML",
+            )
+            return
     if not raw:
         await message.answer("❌ Send a name for your pack, e.g. happy")
         return
@@ -3052,6 +3308,17 @@ async def pack_add_receive_media(message: types.Message, state: FSMContext):
                     safe_extract_zip(path, temp_dir)
                     items_to_add.extend({"path": p} for p in find_media_files(temp_dir))
                 else:
+                    cfg_n = await get_bot_config()
+                    if cfg_n.get("nsfw_guard", True) and not await is_staff(message.from_user.id, message.from_user.username):
+                        flagged, reason = await is_media_nsfw(path, temp_dir)
+                        if flagged:
+                            strikes, banned_now = await record_nsfw_strike(message.from_user, f"append upload: {reason}")
+                            await status.edit_text(
+                                "🚫 <b>Blocked: NSFW content is not allowed.</b>\n"
+                                + ("You have been auto-banned." if banned_now else f"Warning {strikes}/{NSFW_AUTO_BAN_STRIKES}."),
+                                parse_mode="HTML",
+                            )
+                            return
                     start_sec = parse_start_seconds(message.caption) if kind == "video" else None
                     items_to_add.append({"path": path, "start_sec": start_sec})
 
@@ -3175,6 +3442,18 @@ async def menu_text_sticker(callback: types.CallbackQuery, state: FSMContext):
 @dp.message(TextStickerStates.waiting_for_text, F.text)
 async def text_sticker_receive_text(message: types.Message, state: FSMContext):
     txt = message.text.strip()
+    cfg = await get_bot_config()
+    if cfg.get("nsfw_guard", True) and not await is_staff(message.from_user.id, message.from_user.username):
+        bad_kw = has_nsfw_keywords(txt)
+        if bad_kw:
+            strikes, banned_now = await record_nsfw_strike(message.from_user, f"text sticker: {bad_kw}")
+            await state.clear()
+            await message.answer(
+                "🚫 <b>Blocked: NSFW text is not allowed.</b>\n"
+                + ("You have been auto-banned." if banned_now else f"Warning {strikes}/{NSFW_AUTO_BAN_STRIKES}."),
+                parse_mode="HTML",
+            )
+            return
     if not txt or len(txt) > 120:
         await message.answer("❌ Keep text between 1 and 120 characters.")
         return
@@ -3420,7 +3699,7 @@ async def search_gifs_api(query: str, limit: int = 12) -> list[dict]:
         # 2. Tenor API (public demo key works out of the box)
         try:
             endpoint = "search" if q else "trending"
-            url = f"https://g.tenor.com/v1/{endpoint}?key={TENOR_API_KEY}&limit={limit}&media_filter=minimal"
+            url = f"https://g.tenor.com/v1/{endpoint}?key={TENOR_API_KEY}&limit={limit}&media_filter=minimal&contentfilter=medium"
             if q:
                 url += f"&q={quote_plus(q)}"
             async with session.get(url) as resp:
@@ -3506,6 +3785,13 @@ async def gif_search_run(message: types.Message, state: FSMContext):
     if not await guard_access(message):
         return
     q = "" if message.text.strip().lower() == "trending" else message.text.strip()
+    cfg = await get_bot_config()
+    if q and cfg.get("nsfw_guard", True) and not await is_staff(message.from_user.id, message.from_user.username):
+        bad_kw = has_nsfw_keywords(q)
+        if bad_kw:
+            await record_nsfw_strike(message.from_user, f"gif search: {bad_kw}")
+            await message.answer("🚫 NSFW searches are blocked.")
+            return
     wait_msg = await message.answer("🔎 Searching GIFs...")
     items = await search_gifs_api(q, limit=12)
     if not items:
@@ -3633,6 +3919,9 @@ async def gif_add_to_last_pack(callback: types.CallbackQuery):
 async def inline_gif_search(inline_query: InlineQuery):
     """Inline mode: type @BotUsername <query> in any chat to search & send GIFs."""
     q = (inline_query.query or "").strip()
+    if q and has_nsfw_keywords(q):
+        await inline_query.answer([], cache_time=10)
+        return
     items = await search_gifs_api(q, limit=15)
     bot_info = await tg_call(bot.get_me)
     results = []
@@ -3744,6 +4033,10 @@ async def main():
     if not FFMPEG:
         logger.warning("FFmpeg not found! Install via: sudo apt-get install -y ffmpeg")
 
+    if _NudeDetector is not None:
+        asyncio.create_task(asyncio.to_thread(_get_nude_detector))
+    else:
+        logger.warning("nudenet not installed — visual NSFW scanning disabled (keyword filter active). Run: pip install nudenet")
     cleaner_task = asyncio.create_task(periodic_temp_cleaner())
     try:
         await dp.start_polling(bot)
