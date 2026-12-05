@@ -126,7 +126,11 @@ FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
 
 # Cap concurrent FFmpeg jobs for 1.5 CPU / 6 GB RAM VPS
-VIDEO_SEMAPHORE = asyncio.Semaphore(2)
+VIDEO_SEMAPHORE = asyncio.Semaphore(3)
+DOWNLOAD_SEMAPHORE = asyncio.Semaphore(8)
+UPLOAD_SEMAPHORE = asyncio.Semaphore(6)
+ADD_CONCURRENCY = 3
+CREATE_BATCH_SIZE = 50
 
 
 # ====================================================================
@@ -312,17 +316,17 @@ async def convert_video(
     # Quality tiers: (fps, crf, bitrate, maxrate, deadline, cpu_used)
     if custom_emoji:
         tiers = [
-            (30, 18, "550K", "650K", "good", 2),
-            (30, 25, "420K", "500K", "good", 3),
-            (24, 32, "280K", "340K", "good", 4),
-            (20, 40, "180K", "220K", "realtime", 6),
+            (30, 20, "520K", "620K", "good", 4),
+            (30, 28, "380K", "460K", "realtime", 5),
+            (24, 35, "260K", "320K", "realtime", 6),
+            (20, 42, "180K", "220K", "realtime", 8),
         ]
     else:
         tiers = [
-            (30, 28, "560K", "640K", "good", 3),
-            (24, 34, "420K", "480K", "good", 4),
-            (20, 40, "300K", "360K", "good", 5),
-            (15, 46, "200K", "240K", "realtime", 7),
+            (30, 30, "540K", "620K", "realtime", 5),
+            (24, 36, "400K", "460K", "realtime", 6),
+            (20, 42, "290K", "350K", "realtime", 7),
+            (15, 48, "200K", "240K", "realtime", 8),
         ]
 
     async def encode_tier(fps: int, crf: int, bitrate: str, maxrate: str, deadline: str, cpu_used: int):
@@ -1252,11 +1256,12 @@ def home_keyboard(role: str):
 # DOWNLOAD / SOURCE HELPERS
 # ====================================================================
 async def download_telegram_file(file_id: str, destination: str) -> str:
-    info = await bot.get_file(file_id)
-    if info.file_size and info.file_size > MAX_UPLOAD_BYTES:
-        raise ValueError("Telegram source file is larger than 20 MB.")
-    await bot.download_file(info.file_path, destination=destination)
-    return destination
+    async with DOWNLOAD_SEMAPHORE:
+        info = await bot.get_file(file_id)
+        if info.file_size and info.file_size > MAX_UPLOAD_BYTES:
+            raise ValueError("Telegram source file is larger than 20 MB.")
+        await bot.download_file(info.file_path, destination=destination)
+        return destination
 
 
 async def save_message_media(message: types.Message, temp_dir: str) -> tuple[str, str]:
@@ -1445,7 +1450,7 @@ def build_attempts(item, index: int, source_type: str, sticker_type: str, temp_d
             src = await download()
             if kind == "static":
                 return InputSticker(
-                    sticker=FSInputFile(convert_image(src, temp_dir, custom_emoji)),
+                    sticker=FSInputFile(await asyncio.to_thread(convert_image, src, temp_dir, custom_emoji)),
                     format=StickerFormat.STATIC,
                     emoji_list=[emoji_value],
                 )
@@ -1460,7 +1465,7 @@ def build_attempts(item, index: int, source_type: str, sticker_type: str, temp_d
                 validate_tgs(src, custom_emoji=custom_emoji)
                 path = src
             except ValueError:
-                path = scale_tgs(src, temp_dir, target)
+                path = await asyncio.to_thread(scale_tgs, src, temp_dir, target)
             return InputSticker(
                 sticker=FSInputFile(path),
                 format=StickerFormat.ANIMATED,
@@ -1488,7 +1493,7 @@ def build_attempts(item, index: int, source_type: str, sticker_type: str, temp_d
     async def from_file():
         if ext in IMAGE_EXTS:
             return InputSticker(
-                sticker=FSInputFile(convert_image(path, temp_dir, custom_emoji)),
+                sticker=FSInputFile(await asyncio.to_thread(convert_image, path, temp_dir, custom_emoji)),
                 format=StickerFormat.STATIC,
                 emoji_list=[use_emoji],
             )
@@ -1498,7 +1503,7 @@ def build_attempts(item, index: int, source_type: str, sticker_type: str, temp_d
                 validate_tgs(path, custom_emoji=custom_emoji)
                 p = path
             except ValueError:
-                p = scale_tgs(path, temp_dir, target)
+                p = await asyncio.to_thread(scale_tgs, path, temp_dir, target)
             return InputSticker(
                 sticker=FSInputFile(p),
                 format=StickerFormat.ANIMATED,
@@ -2410,8 +2415,51 @@ async def process_title(message: types.Message, state: FSMContext):
 
 
 # ====================================================================
-# CLONE / CREATE ENGINE
+# CLONE / CREATE ENGINE (HIGH-SPEED PARALLEL + 50-ITEM BATCH CREATE)
 # ====================================================================
+async def _prepare_input_sticker(
+    item,
+    index: int,
+    source_type: str,
+    sticker_type: str,
+    temp_dir: str,
+    user_id: int,
+):
+    """Prepare one item (parallel download/convert/upload) returning (index, InputSticker | None, reused, error)."""
+    last_reason = "unknown"
+    for label, build in build_attempts(item, index, source_type, sticker_type, temp_dir):
+        try:
+            inp = await build()
+            if isinstance(inp.sticker, FSInputFile):
+                async with UPLOAD_SEMAPHORE:
+                    uploaded = await tg_call(
+                        lambda s=inp.sticker, fmt=inp.format: bot.upload_sticker_file(
+                            user_id=user_id,
+                            sticker=s,
+                            sticker_format=fmt,
+                        )
+                    )
+                inp = InputSticker(
+                    sticker=uploaded.file_id,
+                    format=inp.format,
+                    emoji_list=inp.emoji_list,
+                )
+            return index, inp, (label == "reuse"), None
+        except TelegramBadRequest as exc:
+            text = str(exc)
+            if any(code.upper() in text.upper() for code in FATAL_ERRORS):
+                raise ValueError(
+                    "Telegram can't create packs for your account yet. "
+                    "Open the bot in private chat, press Start, then try again."
+                ) from exc
+            last_reason = f"{label}: {text[:120]}"
+            continue
+        except Exception as exc:
+            last_reason = f"{label}: {str(exc)[:120]}"
+            continue
+    return index, None, False, last_reason
+
+
 async def run_clone(message: types.Message, state: FSMContext):
     data = await state.get_data()
     items = data.get("original_stickers", [])
@@ -2422,7 +2470,7 @@ async def run_clone(message: types.Message, state: FSMContext):
     needs_repainting = data.get("needs_repainting")
     user_id = message.from_user.id
 
-    status = await message.answer("🚀 Building your pack...")
+    status = await message.answer("⚡ Fast-cloning your pack...")
     started_at = time.time()
 
     try:
@@ -2435,102 +2483,177 @@ async def run_clone(message: types.Message, state: FSMContext):
         max_items = MAX_CUSTOM_EMOJI_PACK_ITEMS if sticker_type == "custom_emoji" else MAX_REGULAR_PACK_ITEMS
         total = len(items)
 
-        packs = []
-        current = None
-        added = 0
-        failures = []
-        reused = 0
+        # ---- PHASE 1: Parallel download, conversion & file pre-upload ----
+        prep_sem = asyncio.Semaphore(6)
+        prepared_count = 0
         last_update = 0.0
 
-        async def open_new_pack(input_sticker):
+        async def _worker(idx: int, raw_item):
+            nonlocal prepared_count, last_update
+            async with prep_sem:
+                res = await _prepare_input_sticker(
+                    raw_item, idx, source_type, sticker_type, temp_dir, user_id
+                )
+            prepared_count += 1
+            now_t = time.time()
+            if total > 3 and (now_t - last_update >= 1.8 or prepared_count == total):
+                last_update = now_t
+                try:
+                    await status.edit_text(
+                        "⚡ PREPARING STICKERS (PARALLEL)\n\n"
+                        f"{progress_bar(prepared_count, total)}\n\n"
+                        f"📊 Prepared: {prepared_count}/{total}"
+                    )
+                except TelegramBadRequest:
+                    pass
+            return res
+
+        results = await asyncio.gather(
+            *(_worker(i, it) for i, it in enumerate(items, start=1))
+        )
+        results.sort(key=lambda r: r[0])
+
+        ready: list[tuple[int, InputSticker]] = []
+        failures: list[tuple[int, str]] = []
+        reused = 0
+        for idx, inp, is_reused, err in results:
+            if inp is not None:
+                ready.append((idx, inp))
+                if is_reused:
+                    reused += 1
+            else:
+                failures.append((idx, err or "prepare failed"))
+
+        if not ready:
+            first = failures[0][1] if failures else "no stickers"
+            raise ValueError(f"Could not prepare any stickers.\nFirst error: {first}")
+
+        # ---- PHASE 2: Batch-create packs (up to 50 stickers per API call!) ----
+        packs = []
+        added = 0
+        last_update = 0.0
+
+        async def create_pack_batch(batch: list[tuple[int, InputSticker]]):
+            """Create a new pack with up to 50 stickers in ONE Telegram request."""
             part = len(packs) + 1
             title = brand_title(base_title, part)
+            stickers_payload = [inp for _, inp in batch]
             for _ in range(5):
                 name = make_short_name(base_title, bot_info.username)
                 try:
                     kwargs = dict(
-                        user_id=user_id, name=name, title=title,
-                        stickers=[input_sticker], sticker_type=sticker_type,
+                        user_id=user_id,
+                        name=name,
+                        title=title,
+                        stickers=stickers_payload,
+                        sticker_type=sticker_type,
                     )
                     if sticker_type == "custom_emoji":
                         kwargs["needs_repainting"] = bool(needs_repainting)
                     await tg_call(lambda: bot.create_new_sticker_set(**kwargs))
-                    pack = {"name": name, "title": title, "count": 1}
+                    pack = {"name": name, "title": title, "count": len(batch)}
                     packs.append(pack)
-                    return pack
+                    return pack, len(batch), []
                 except TelegramBadRequest as exc:
-                    if "SHORT_NAME_OCCUPIED" in str(exc).upper() or "NAME_INVALID" in str(exc).upper():
-                        await asyncio.sleep(0.3)
+                    upper = str(exc).upper()
+                    if "SHORT_NAME_OCCUPIED" in upper or "NAME_INVALID" in upper:
+                        await asyncio.sleep(0.2)
                         continue
-                    raise
-            raise ValueError("Could not get a free pack link name.")
-
-        for index, item in enumerate(items, start=1):
-            done = False
-            reason = "unknown"
-            for label, build in build_attempts(item, index, source_type, sticker_type, temp_dir):
-                try:
-                    input_sticker = await build()
-                except Exception as exc:
-                    reason = f"{label}: {str(exc)[:120]}"
-                    continue
-                try:
-                    if current is None or current["count"] >= max_items:
-                        current = await open_new_pack(input_sticker)
-                    else:
-                        try:
-                            await tg_call(lambda: bot.add_sticker_to_set(
-                                user_id=user_id, name=current["name"], sticker=input_sticker
-                            ))
-                            current["count"] += 1
-                        except TelegramBadRequest as exc:
-                            if any(code in str(exc).upper() for code in PACK_FULL_ERRORS):
-                                current = await open_new_pack(input_sticker)
-                            else:
-                                raise
-                    added += 1
-                    reused += label == "reuse"
-                    done = True
-                    break
-                except TelegramBadRequest as exc:
-                    text = str(exc)
-                    if any(code.upper() in text.upper() for code in FATAL_ERRORS):
+                    if any(code.upper() in upper for code in FATAL_ERRORS):
                         raise ValueError(
                             "Telegram can't create packs for your account yet. "
                             "Open the bot in private chat, press Start, then try again."
                         ) from exc
-                    reason = f"{label}: {text[:120]}"
-                    logger.info("Sticker %s attempt %s rejected: %s", index, label, text)
-                    continue
-            if not done:
-                failures.append((index, reason))
-                logger.warning("Sticker %s skipped after all attempts: %s", index, reason)
+                    logger.info("Batch create rejected (%s), falling back to item-by-item", exc)
+                    break
 
-            if time.time() - last_update >= 2 or index == total:
-                last_update = time.time()
+            pack = None
+            batch_added = 0
+            batch_failed = []
+            for idx, inp in batch:
                 try:
-                    await status.edit_text(
-                        "⚡ CREATING PACK\n\n"
-                        f"{progress_bar(index, total)}\n\n"
-                        f"📊 Processed: {index}/{total}\n"
-                        f"✅ Added: {added}\n"
-                        f"❌ Skipped: {len(failures)}"
-                    )
-                except TelegramBadRequest:
-                    pass
-            await asyncio.sleep(0.08)
+                    if pack is None:
+                        for _ in range(5):
+                            name = make_short_name(base_title, bot_info.username)
+                            try:
+                                kwargs = dict(
+                                    user_id=user_id,
+                                    name=name,
+                                    title=title,
+                                    stickers=[inp],
+                                    sticker_type=sticker_type,
+                                )
+                                if sticker_type == "custom_emoji":
+                                    kwargs["needs_repainting"] = bool(needs_repainting)
+                                await tg_call(lambda: bot.create_new_sticker_set(**kwargs))
+                                pack = {"name": name, "title": title, "count": 1}
+                                packs.append(pack)
+                                batch_added += 1
+                                break
+                            except TelegramBadRequest as e2:
+                                if "SHORT_NAME_OCCUPIED" in str(e2).upper():
+                                    continue
+                                raise
+                    else:
+                        await tg_call(lambda s=inp: bot.add_sticker_to_set(
+                            user_id=user_id, name=pack["name"], sticker=s
+                        ))
+                        pack["count"] += 1
+                        batch_added += 1
+                except Exception as exc:
+                    batch_failed.append((idx, str(exc)[:120]))
+            return pack, batch_added, batch_failed
+
+        for chunk_start in range(0, len(ready), max_items):
+            chunk = ready[chunk_start:chunk_start + max_items]
+            first_batch = chunk[:CREATE_BATCH_SIZE]
+            rest = chunk[CREATE_BATCH_SIZE:]
+
+            pack, batch_added, batch_failed = await create_pack_batch(first_batch)
+            added += batch_added
+            failures.extend(batch_failed)
+            if pack is None:
+                continue
+
+            if rest:
+                add_sem = asyncio.Semaphore(ADD_CONCURRENCY)
+
+                async def _add_one(idx: int, inp: InputSticker):
+                    nonlocal added, last_update
+                    async with add_sem:
+                        try:
+                            await tg_call(lambda s=inp: bot.add_sticker_to_set(
+                                user_id=user_id, name=pack["name"], sticker=s
+                            ))
+                            pack["count"] += 1
+                            added += 1
+                        except Exception as exc:
+                            failures.append((idx, str(exc)[:120]))
+                    now_t = time.time()
+                    if now_t - last_update >= 1.8 or (added + len(failures)) >= total:
+                        last_update = now_t
+                        try:
+                            await status.edit_text(
+                                "🚀 BUILDING PACK\n\n"
+                                f"{progress_bar(added + len(failures), total)}\n\n"
+                                f"✅ Added: {added}/{total}\n"
+                                f"❌ Skipped: {len(failures)}"
+                            )
+                        except TelegramBadRequest:
+                            pass
+
+                await asyncio.gather(*(_add_one(idx, inp) for idx, inp in rest))
 
         if not packs:
             first = failures[0][1] if failures else "no stickers"
             raise ValueError(f"Telegram rejected every sticker.\nFirst error: {first}")
 
-        # Verify against Telegram and collect all created stickers for random showcase/channel post
         verified = 0
         all_real_stickers = []
         now = int(time.time())
         for pack in packs:
             try:
-                real = await tg_call(lambda: bot.get_sticker_set(name=pack["name"]))
+                real = await tg_call(lambda p=pack: bot.get_sticker_set(name=p["name"]))
                 pack["count"] = len(real.stickers)
                 all_real_stickers.extend(real.stickers)
             except TelegramAPIError:
@@ -2552,12 +2675,11 @@ async def run_clone(message: types.Message, state: FSMContext):
                 upsert=True,
             )
 
-        # Pick a random sticker for collection & clean channel post
         showcase_sticker = random.choice(all_real_stickers) if all_real_stickers else None
-        await add_to_collection(showcase_sticker, sticker_type)
-        await post_to_channel(all_real_stickers, packs[0]["name"], packs[0]["title"], sticker_type)
+        asyncio.create_task(add_to_collection(showcase_sticker, sticker_type))
+        asyncio.create_task(post_to_channel(all_real_stickers, packs[0]["name"], packs[0]["title"], sticker_type))
 
-        elapsed = int(time.time() - started_at)
+        elapsed = max(1, int(time.time() - started_at))
         first_url = pack_url_for(packs[0]["name"], sticker_type)
         await users_col.update_one(
             {"user_id": user_id},
@@ -2567,7 +2689,6 @@ async def run_clone(message: types.Message, state: FSMContext):
             },
         )
 
-        # Action buttons INCLUDING "Add More to This Pack"!
         buttons = [
             [make_button(f"💎 Open {p['title'][:38]}", url=pack_url_for(p["name"], sticker_type), style=STYLE_SUCCESS)]
             for p in packs
@@ -2611,7 +2732,6 @@ async def run_clone(message: types.Message, state: FSMContext):
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)
         await state.clear()
-
 
 # ====================================================================
 # MY PACKS + ADD MORE TO EXISTING PACK + DELETE STICKER
