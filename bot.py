@@ -88,7 +88,7 @@ WATERMARK_TEXT = os.getenv("WATERMARK_TEXT", BRAND_TAG).strip() or BRAND_TAG
 WATERMARK_STYLE = os.getenv("WATERMARK_STYLE", "top_left").strip() or "top_left"
 
 # GIF / Meme Search API keys (Tenor v1 public demo key works out of the box; set your own for higher quota)
-TENOR_API_KEY = os.getenv("TENOR_API_KEY", "LIVDSRZULELA").strip()
+TENOR_API_KEY = os.getenv("TENOR_API_KEY", "").strip()
 GIPHY_API_KEY = os.getenv("GIPHY_API_KEY", "").strip()
 
 # NSFW Shield defaults (local AI via NudeNet + keyword filter + auto-ban on 3 strikes)
@@ -3662,13 +3662,32 @@ async def photo_fx_render(callback: types.CallbackQuery, state: FSMContext):
 _GIF_CACHE: dict[str, dict] = {}
 
 
+_NEKOS_CATEGORIES = {
+    "kiss", "hug", "pat", "cry", "smile", "blush", "wink", "wave", "dance",
+    "happy", "laugh", "cuddle", "slap", "poke", "bite", "baka", "bored",
+    "facepalm", "highfive", "kick", "nod", "pout", "punch", "shrug", "sleep",
+    "smug", "stare", "think", "thumbsup", "tickle", "yeet",
+}
+
+
 async def search_gifs_api(query: str, limit: int = 12) -> list[dict]:
-    """Search trending/keyword GIFs via Tenor (or Giphy if configured)."""
+    """Multi-provider GIF search:
+    1) Giphy API v1 (if GIPHY_API_KEY set)
+    2) Tenor API v2 (if TENOR_API_KEY set)
+    3) Zero-key Tenor public web search fallback
+    4) Zero-key Nekos.best anime reaction fallback
+    """
     q = (query or "").strip()
     results: list[dict] = []
-    timeout = aiohttp.ClientTimeout(total=12)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        # 1. Try Giphy if user supplied GIPHY_API_KEY
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        )
+    }
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        # 1. Giphy API v1
         if GIPHY_API_KEY:
             try:
                 endpoint = "search" if q else "trending"
@@ -3696,33 +3715,92 @@ async def search_gifs_api(query: str, limit: int = 12) -> list[dict]:
             except Exception as exc:
                 logger.warning("Giphy search failed: %s", exc)
 
-        # 2. Tenor API (public demo key works out of the box)
+        # 2. Tenor API v2 (https://tenor.googleapis.com/v2)
+        if TENOR_API_KEY and TENOR_API_KEY != "LIVDSRZULELA":
+            try:
+                endpoint = "search" if q else "featured"
+                url = (
+                    f"https://tenor.googleapis.com/v2/{endpoint}"
+                    f"?key={TENOR_API_KEY}&limit={limit}&contentfilter=medium&media_filter=gif,tinygif,mp4"
+                )
+                if q:
+                    url += f"&q={quote_plus(q)}"
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        for item in data.get("results", []):
+                            mf = item.get("media_formats") or {}
+                            gif_url = (mf.get("tinygif") or mf.get("gif") or {}).get("url")
+                            mp4_url = (mf.get("mp4") or mf.get("gif") or {}).get("url") or gif_url
+                            if gif_url:
+                                results.append({
+                                    "id": str(item.get("id", time.time_ns())),
+                                    "title": item.get("content_description") or q or "GIF",
+                                    "gif_url": gif_url,
+                                    "media_url": mp4_url,
+                                    "thumb_url": gif_url,
+                                })
+                        if results:
+                            return results
+            except Exception as exc:
+                logger.warning("Tenor v2 search failed: %s", exc)
+
+        # 3. Zero-key Tenor public web search fallback
         try:
-            endpoint = "search" if q else "trending"
-            url = f"https://g.tenor.com/v1/{endpoint}?key={TENOR_API_KEY}&limit={limit}&media_filter=minimal&contentfilter=medium"
             if q:
-                url += f"&q={quote_plus(q)}"
-            async with session.get(url) as resp:
+                slug = re.sub(r"[^a-zA-Z0-9]+", "-", q.lower()).strip("-") or "funny"
+                web_url = f"https://tenor.com/search/{slug}-gifs"
+            else:
+                web_url = "https://tenor.com/search/trending-gifs"
+            async with session.get(web_url) as resp:
                 if resp.status == 200:
-                    data = await resp.json()
-                    for item in data.get("results", []):
-                        media_list = item.get("media") or []
-                        if not media_list:
+                    page_html = await resp.text()
+                    # Extract unique media.tenor.com GIF URLs
+                    found = re.findall(r'https://media\.tenor\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+\.gif', page_html)
+                    seen = set()
+                    for gurl in found:
+                        if gurl in seen:
                             continue
-                        m = media_list[0]
-                        gif_url = (m.get("tinygif") or m.get("gif") or {}).get("url")
-                        mp4_url = (m.get("mp4") or m.get("tinymp4") or m.get("gif") or {}).get("url") or gif_url
-                        thumb = (m.get("tinygif") or {}).get("preview") or gif_url
-                        if gif_url:
-                            results.append({
-                                "id": str(item.get("id", time.time_ns())),
-                                "title": item.get("content_description") or q or "GIF",
-                                "gif_url": gif_url,
-                                "media_url": mp4_url,
-                                "thumb_url": thumb,
-                            })
+                        seen.add(gurl)
+                        gid = re.sub(r"[^A-Za-z0-9]", "", gurl[-28:])[:24] or str(time.time_ns())
+                        results.append({
+                            "id": gid,
+                            "title": q or "Trending GIF",
+                            "gif_url": gurl,
+                            "media_url": gurl,
+                            "thumb_url": gurl,
+                        })
+                        if len(results) >= limit:
+                            break
+                    if results:
+                        return results
         except Exception as exc:
-            logger.warning("Tenor search failed: %s", exc)
+            logger.warning("Tenor web fallback failed: %s", exc)
+
+        # 4. Zero-key Nekos.best anime reaction fallback
+        try:
+            words = [w.lower() for w in re.findall(r"[a-zA-Z]+", q or "")]
+            cat = next((w for w in words if w in _NEKOS_CATEGORIES), "smile" if not q else None)
+            if cat:
+                nurl = f"https://nekos.best/api/v2/{cat}?amount={min(limit, 10)}"
+                async with session.get(nurl) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        for idx, item in enumerate(data.get("results", [])):
+                            gurl = item.get("url")
+                            if gurl:
+                                results.append({
+                                    "id": f"nk_{cat}_{idx}_{int(time.time())}",
+                                    "title": item.get("anime_name") or cat,
+                                    "gif_url": gurl,
+                                    "media_url": gurl,
+                                    "thumb_url": gurl,
+                                })
+                        if results:
+                            return results
+        except Exception as exc:
+            logger.warning("Nekos.best fallback failed: %s", exc)
+
     return results
 
 
