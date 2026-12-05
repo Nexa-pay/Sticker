@@ -32,22 +32,13 @@ from aiogram.types import (
 )
 from motor.motor_asyncio import AsyncIOMotorClient
 
-from media_engine import (
-    CUSTOM_EMOJI_SIZE,
-    FFMPEG,
-    IMAGE_EXTS,
-    STATIC_STICKER_SIZE,
-    VIDEO_EXTS,
-    cleanup_stale_temp_dirs,
-    convert_image,
-    convert_video,
-    find_media_files,
-    safe_extract_zip,
-    scale_tgs,
-    validate_tgs,
-    video_to_static,
-)
-from text_sticker import TEXT_STYLES, apply_photo_effect, render_text_sticker
+import gzip
+import json
+import textwrap
+import zipfile
+from typing import Optional, Tuple
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 try:
     import psutil
@@ -111,6 +102,667 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 logger = logging.getLogger("elite_creator")
+
+# ====================================================================
+# HIGH-QUALITY MEDIA ENGINE (IMAGES, TGS, SMART VP9 VIDEO, ZIP)
+# ====================================================================
+
+# Telegram limits
+STATIC_STICKER_SIZE = 512
+CUSTOM_EMOJI_SIZE = 100
+MAX_STATIC_STICKER_BYTES = 512 * 1024
+MAX_VIDEO_STICKER_BYTES = 256 * 1024
+MAX_TGS_BYTES = 64 * 1024
+MAX_VIDEO_DURATION = 2.95  # Strictly under Telegram's 3.0s hard cap
+
+# ZIP limits
+MAX_ZIP_FILES = 200
+MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+
+VIDEO_EXTS = {".webm", ".mp4", ".mov", ".mkv", ".gif", ".avi", ".m4v", ".mpeg", ".mpg"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+FFMPEG = shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe")
+
+# Cap concurrent FFmpeg jobs for 1.5 CPU / 6 GB RAM VPS
+VIDEO_SEMAPHORE = asyncio.Semaphore(2)
+
+
+# ====================================================================
+# STATIC IMAGE CONVERSION (HIGH QUALITY FOR STICKERS & CUSTOM EMOJIS)
+# ====================================================================
+def convert_image(input_path: str, output_dir: str, custom_emoji: bool = False) -> str:
+    """Convert an image into a crisp Telegram-compliant WebP sticker or 100x100 custom emoji."""
+    os.makedirs(output_dir, exist_ok=True)
+    target = CUSTOM_EMOJI_SIZE if custom_emoji else STATIC_STICKER_SIZE
+    output_path = os.path.join(output_dir, f"converted_{time.time_ns()}.webp")
+
+    try:
+        with Image.open(input_path) as source:
+            image = ImageOps.exif_transpose(source).convert("RGBA")
+
+            if custom_emoji:
+                # High-quality Lanczos resize for 100x100 custom emoji
+                image.thumbnail((target, target), Image.Resampling.LANCZOS)
+                # Subtle unsharp mask preserves fine detail at 100x100
+                image = image.filter(ImageFilter.UnsharpMask(radius=0.8, percent=85, threshold=2))
+            else:
+                image.thumbnail((target, target), Image.Resampling.LANCZOS)
+
+            canvas = Image.new("RGBA", (target, target), (0, 0, 0, 0))
+            offset = ((target - image.width) // 2, (target - image.height) // 2)
+            canvas.alpha_composite(image, offset)
+
+            out = tempfile.NamedTemporaryFile(suffix=".webp", dir=output_dir, delete=False)
+            temp_output = out.name
+            out.close()
+
+            try:
+                if custom_emoji:
+                    # Try lossless WebP first for razor-sharp 100x100 custom emojis
+                    canvas.save(temp_output, "WEBP", lossless=True, quality=100, method=6)
+                    if os.path.getsize(temp_output) > MAX_STATIC_STICKER_BYTES:
+                        canvas.save(temp_output, "WEBP", quality=96, method=6)
+                else:
+                    canvas.save(temp_output, "WEBP", quality=95, method=6)
+
+                if os.path.getsize(temp_output) > MAX_STATIC_STICKER_BYTES:
+                    canvas.save(temp_output, "WEBP", quality=82, method=5)
+                if os.path.getsize(temp_output) > MAX_STATIC_STICKER_BYTES:
+                    canvas.save(temp_output, "WEBP", quality=68, method=4)
+                if os.path.getsize(temp_output) > MAX_STATIC_STICKER_BYTES:
+                    raise ValueError("Converted WebP exceeds Telegram's 512 KB static sticker limit.")
+
+                os.replace(temp_output, output_path)
+            except Exception:
+                if os.path.exists(temp_output):
+                    os.unlink(temp_output)
+                raise
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"Could not read this image: {exc}") from exc
+
+    return output_path
+
+
+# ====================================================================
+# TGS VALIDATION & SCALING
+# ====================================================================
+def validate_tgs(path: str, custom_emoji: bool = False) -> None:
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as file:
+            data = json.load(file)
+    except Exception as exc:
+        raise ValueError(f"Invalid TGS animation: {exc}") from exc
+
+    width, height = data.get("w"), data.get("h")
+    if not isinstance(width, (int, float)) or not isinstance(height, (int, float)):
+        raise ValueError("TGS animation has no valid width/height.")
+    expected = CUSTOM_EMOJI_SIZE if custom_emoji else STATIC_STICKER_SIZE
+    if width != expected or height != expected:
+        raise ValueError(
+            f"TGS canvas is {width}x{height}; this pack type requires {expected}x{expected}."
+        )
+    if os.path.getsize(path) > MAX_TGS_BYTES:
+        raise ValueError("TGS file exceeds Telegram's 64 KB animation limit.")
+
+
+def scale_tgs(path: str, output_dir: str, target: int) -> str:
+    """Resize a Lottie/TGS canvas by wrapping it in a scaled pre-composition."""
+    with gzip.open(path, "rt", encoding="utf-8") as file:
+        data = json.load(file)
+    w, h = data.get("w"), data.get("h")
+    if not w or not h:
+        raise ValueError("TGS has no canvas size.")
+    scale = target / max(w, h) * 100
+    asset_id = f"scaled_{time.time_ns()}"
+    layer = {
+        "ddd": 0, "ind": 1, "ty": 0, "refId": asset_id, "sr": 1, "ao": 0, "bm": 0,
+        "w": w, "h": h, "ip": data.get("ip", 0), "op": data.get("op", 60), "st": 0,
+        "ks": {
+            "o": {"a": 0, "k": 100}, "r": {"a": 0, "k": 0},
+            "p": {"a": 0, "k": [target / 2, target / 2, 0]},
+            "a": {"a": 0, "k": [w / 2, h / 2, 0]},
+            "s": {"a": 0, "k": [scale, scale, 100]},
+        },
+    }
+    assets = list(data.get("assets", []))
+    assets.append({"id": asset_id, "layers": data.get("layers", [])})
+    data.update({"w": target, "h": target, "layers": [layer], "assets": assets})
+    out = os.path.join(output_dir, f"scaled_{time.time_ns()}.tgs")
+    with gzip.open(out, "wt", encoding="utf-8", compresslevel=9) as file:
+        json.dump(data, file, separators=(",", ":"))
+    if os.path.getsize(out) > MAX_TGS_BYTES:
+        raise ValueError("Scaled TGS exceeds 64 KB.")
+    return out
+
+
+# ====================================================================
+# VIDEO PROBING & SMART VP9 CONVERSION
+# ====================================================================
+async def probe_duration(input_path: str) -> float:
+    """Return video duration in seconds using ffprobe (0.0 if unavailable)."""
+    probe_bin = shutil.which("ffprobe")
+    if not probe_bin:
+        return 0.0
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            probe_bin,
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            input_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+        val = stdout.decode(errors="replace").strip()
+        return float(val) if val and val != "N/A" else 0.0
+    except Exception:
+        return 0.0
+
+
+async def convert_video(
+    input_path: str,
+    output_dir: str,
+    custom_emoji: bool = False,
+    start_sec: Optional[float] = None,
+    speed_fit: bool = True,
+) -> str:
+    """Convert any video or GIF into a crisp Telegram VP9 WebM sticker or 100x100 custom emoji.
+
+    Fixes:
+    - Uses strict -t 2.95 so Telegram never rejects with STICKER_VIDEO_LONG (which previously
+      caused a fallback to 1 static frame).
+    - Smoothly speed-fits 3.0s-6.0s clips into 2.95s so the full action plays naturally.
+    - For longer clips (>6s), takes a clean 2.95s clip (from start_sec if given, else 0s).
+    - Uses high-quality CRF/bitrate ladders tuned separately for 100x100 emojis and 512x512 stickers.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise ValueError("FFmpeg is not installed. Run: sudo apt-get install -y ffmpeg")
+
+    os.makedirs(output_dir, exist_ok=True)
+    target = CUSTOM_EMOJI_SIZE if custom_emoji else STATIC_STICKER_SIZE
+    output_path = os.path.join(output_dir, f"video_{time.time_ns()}.webm")
+
+    duration = await probe_duration(input_path)
+    seek_args: list[str] = []
+    pts_filter = ""
+
+    if start_sec is not None and start_sec > 0:
+        if duration <= 0 or start_sec < max(duration - 0.3, 0):
+            seek_args = ["-ss", f"{start_sec:.2f}"]
+    elif speed_fit and 3.0 < duration <= 6.0:
+        # Smoothly fit 3-6s clip into 2.90s (max ~2.06x speed, looks natural)
+        factor = duration / 2.90
+        pts_filter = f"setpts=PTS/{factor:.4f},"
+
+    sharpen_filter = "unsharp=3:3:0.5:3:3:0.0," if custom_emoji else ""
+
+    def build_vf(fps: int) -> str:
+        return (
+            f"{pts_filter}"
+            f"scale={target}:{target}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"{sharpen_filter}"
+            f"pad={target}:{target}:(ow-iw)/2:(oh-ih)/2:color=black@0,"
+            f"setsar=1,fps={fps},format=yuva420p"
+        )
+
+    # Quality tiers: (fps, crf, bitrate, maxrate, deadline, cpu_used)
+    if custom_emoji:
+        tiers = [
+            (30, 18, "550K", "650K", "good", 2),
+            (30, 25, "420K", "500K", "good", 3),
+            (24, 32, "280K", "340K", "good", 4),
+            (20, 40, "180K", "220K", "realtime", 6),
+        ]
+    else:
+        tiers = [
+            (30, 28, "560K", "640K", "good", 3),
+            (24, 34, "420K", "480K", "good", 4),
+            (20, 40, "300K", "360K", "good", 5),
+            (15, 46, "200K", "240K", "realtime", 7),
+        ]
+
+    async def encode_tier(fps: int, crf: int, bitrate: str, maxrate: str, deadline: str, cpu_used: int):
+        cmd = [
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+            *seek_args,
+            "-i", input_path,
+            "-t", f"{MAX_VIDEO_DURATION:.2f}",
+            "-an", "-sn", "-dn",
+            "-vf", build_vf(fps),
+            "-c:v", "libvpx-vp9",
+            "-pix_fmt", "yuva420p",
+            "-b:v", bitrate,
+            "-maxrate", maxrate,
+            "-bufsize", maxrate,
+            "-crf", str(crf),
+            "-deadline", deadline,
+            "-cpu-used", str(cpu_used),
+            "-row-mt", "1",
+            "-threads", "2",
+            "-auto-alt-ref", "0",
+            "-metadata:s:v:0", "alpha_mode=1",
+            "-f", "webm", output_path,
+        ]
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, stderr = await asyncio.wait_for(process.communicate(), timeout=120)
+        except asyncio.TimeoutError:
+            process.kill()
+            await process.communicate()
+            raise ValueError("Video conversion timed out. Try a shorter clip.")
+        if process.returncode != 0:
+            raise ValueError("FFmpeg conversion failed: " + stderr.decode(errors="replace")[-600:])
+
+    async with VIDEO_SEMAPHORE:
+        last_err = None
+        for fps, crf, bitrate, maxrate, deadline, cpu_used in tiers:
+            try:
+                await encode_tier(fps, crf, bitrate, maxrate, deadline, cpu_used)
+                if os.path.isfile(output_path) and 0 < os.path.getsize(output_path) <= MAX_VIDEO_STICKER_BYTES:
+                    return output_path
+            except Exception as exc:
+                last_err = exc
+                logger.warning("Video encode tier (fps=%s crf=%s) failed: %s", fps, crf, exc)
+
+    if last_err:
+        raise last_err
+    raise ValueError(
+        "Converted WebM is still larger than Telegram's 256 KB limit. "
+        "Try trimming the video or using a simpler clip."
+    )
+
+
+async def video_to_static(path: str, output_dir: str, custom_emoji: bool) -> str:
+    """Last-resort fallback: grab a mid-clip frame of a video as a static sticker."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise ValueError("FFmpeg missing for static fallback.")
+    frame = os.path.join(output_dir, f"frame_{time.time_ns()}.png")
+    for extra in (["-c:v", "libvpx-vp9"], []):
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+            *extra, "-i", path, "-frames:v", "1", frame,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=60)
+        if os.path.isfile(frame) and os.path.getsize(frame) > 0:
+            break
+    if not os.path.isfile(frame):
+        raise ValueError("Could not extract a frame.")
+    return convert_image(frame, output_dir, custom_emoji=custom_emoji)
+
+
+# ====================================================================
+# ZIP & TEMP CLEANUP HELPERS
+# ====================================================================
+def safe_extract_zip(zip_path: str, destination: str) -> None:
+    with zipfile.ZipFile(zip_path, "r") as archive:
+        entries = archive.infolist()
+        if len(entries) > MAX_ZIP_FILES:
+            raise ValueError(f"ZIP contains too many entries. Maximum: {MAX_ZIP_FILES}.")
+        total_size = sum(item.file_size for item in entries)
+        if total_size > MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise ValueError("ZIP is too large after extraction.")
+        root = os.path.realpath(destination)
+        for item in entries:
+            target = os.path.realpath(os.path.join(destination, item.filename))
+            if not target.startswith(root + os.sep) and target != root:
+                raise ValueError("ZIP contains an unsafe file path.")
+        archive.extractall(destination)
+
+
+def find_media_files(directory: str) -> list[str]:
+    supported = IMAGE_EXTS | VIDEO_EXTS | {".tgs"}
+    result = []
+    for root, _, files in os.walk(directory):
+        for filename in files:
+            if filename.lower() == "stickers.zip":
+                continue
+            if Path(filename).suffix.lower() in supported:
+                result.append(os.path.join(root, filename))
+    return sorted(result)
+
+
+def cleanup_stale_temp_dirs(max_age_seconds: int = 1800) -> tuple[int, int]:
+    """Remove stale temp folders created by the bot to protect 10 GB VPS disk."""
+    tmp_root = tempfile.gettempdir()
+    now = time.time()
+    removed = 0
+    reclaimed_bytes = 0
+    try:
+        for entry in os.scandir(tmp_root):
+            if not entry.is_dir():
+                continue
+            if not entry.name.startswith(("elite_creator_", "txt_sticker_")):
+                continue
+            try:
+                age = now - entry.stat().st_mtime
+                if age >= max_age_seconds:
+                    for root, _, files in os.walk(entry.path):
+                        for f in files:
+                            try:
+                                reclaimed_bytes += os.path.getsize(os.path.join(root, f))
+                            except OSError:
+                                pass
+                    shutil.rmtree(entry.path, ignore_errors=True)
+                    removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return removed, reclaimed_bytes
+
+# ====================================================================
+# TEXT-TO-STICKER / EMOJI & PHOTO EFFECTS ENGINE
+# ====================================================================
+# Candidate system bold fonts on Debian/Ubuntu/Alpine VPS
+FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+]
+
+TEXT_STYLES = {
+    "gradient": {
+        "label": "🌈 Gradient Pill",
+        "bg_start": (106, 17, 203),
+        "bg_end": (255, 65, 108),
+        "text": (255, 255, 255, 255),
+        "stroke": (25, 10, 45, 200),
+        "border": (255, 255, 255, 110),
+        "pill": True,
+    },
+    "neon": {
+        "label": "⚡ Neon Glow",
+        "bg_start": (12, 16, 36),
+        "bg_end": (22, 28, 58),
+        "text": (0, 245, 255, 255),
+        "stroke": (255, 0, 170, 230),
+        "border": (0, 245, 255, 235),
+        "pill": True,
+        "glow": (0, 245, 255, 180),
+    },
+    "meme": {
+        "label": "🔥 Bold Meme",
+        "bg_start": None,
+        "bg_end": None,
+        "text": (255, 255, 255, 255),
+        "stroke": (0, 0, 0, 255),
+        "border": None,
+        "pill": False,
+    },
+    "glass": {
+        "label": "💎 Dark Glass",
+        "bg_start": (28, 32, 44),
+        "bg_end": (18, 20, 30),
+        "text": (245, 248, 255, 255),
+        "stroke": (0, 0, 0, 140),
+        "border": (255, 255, 255, 130),
+        "pill": True,
+    },
+    "gold": {
+        "label": "👑 Gold Luxury",
+        "bg_start": (32, 24, 12),
+        "bg_end": (64, 46, 18),
+        "text": (255, 215, 95, 255),
+        "stroke": (20, 12, 4, 240),
+        "border": (255, 205, 75, 220),
+        "pill": True,
+    },
+}
+
+
+def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for path in FONT_CANDIDATES:
+        if os.path.isfile(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _create_gradient(size: Tuple[int, int], c1: Tuple[int, int, int], c2: Tuple[int, int, int]) -> Image.Image:
+    w, h = size
+    base = Image.new("RGBA", (w, h))
+    draw = ImageDraw.Draw(base)
+    for y in range(h):
+        t = y / max(h - 1, 1)
+        r = int(c1[0] + (c2[0] - c1[0]) * t)
+        g = int(c1[1] + (c2[1] - c1[1]) * t)
+        b = int(c1[2] + (c2[2] - c1[2]) * t)
+        draw.line([(0, y), (w, y)], fill=(r, g, b, 245))
+    return base
+
+
+def _wrap_and_fit(
+    text: str,
+    max_width: int,
+    max_height: int,
+    start_size: int,
+    min_size: int,
+) -> tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont, int]:
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        cleaned = "Hello!"
+
+    # Preserve explicit newlines if user typed multiple lines
+    raw_lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    if len(raw_lines) > 1:
+        candidate_widths = [18]
+    else:
+        n = len(cleaned)
+        if n <= 8:
+            candidate_widths = [10]
+        elif n <= 20:
+            candidate_widths = [12, 10]
+        elif n <= 45:
+            candidate_widths = [15, 13]
+        else:
+            candidate_widths = [18, 16]
+
+    probe = Image.new("RGBA", (10, 10))
+    draw = ImageDraw.Draw(probe)
+
+    for size in range(start_size, min_size - 1, -4):
+        font = _load_font(size)
+        stroke_w = max(2, size // 16)
+        for wrap_w in candidate_widths:
+            if len(raw_lines) > 1:
+                wrapped = "\n".join(textwrap.fill(line, width=wrap_w) for line in raw_lines)
+            else:
+                wrapped = textwrap.fill(cleaned, width=wrap_w)
+            bbox = draw.multiline_textbbox(
+                (0, 0), wrapped, font=font, spacing=max(8, size // 6),
+                align="center", stroke_width=stroke_w
+            )
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            if tw <= max_width and th <= max_height:
+                return wrapped, font, stroke_w
+
+    font = _load_font(min_size)
+    wrapped = textwrap.fill(cleaned, width=18)
+    return wrapped, font, max(2, min_size // 16)
+
+
+def render_text_sticker(
+    text: str,
+    output_dir: str,
+    style_key: str = "gradient",
+    custom_emoji: bool = False,
+) -> str:
+    """Render styled text into a Telegram-ready 512x512 sticker or 100x100 custom emoji WebP."""
+    os.makedirs(output_dir, exist_ok=True)
+    style = TEXT_STYLES.get(style_key, TEXT_STYLES["gradient"])
+
+    target = CUSTOM_EMOJI_SIZE if custom_emoji else STATIC_STICKER_SIZE
+    # 2x supersampling (min 512 internal canvas for clean typography)
+    hi = max(target * 2, 512)
+    canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+
+    pad = int(hi * 0.11)
+    max_text_w = hi - pad * 2 - (int(hi * 0.10) if style["pill"] else 0)
+    max_text_h = hi - pad * 2 - (int(hi * 0.10) if style["pill"] else 0)
+
+    wrapped, font, stroke_w = _wrap_and_fit(
+        text,
+        max_width=max_text_w,
+        max_height=max_text_h,
+        start_size=int(hi * 0.28),
+        min_size=int(hi * 0.06),
+    )
+
+    draw = ImageDraw.Draw(canvas)
+    spacing = max(8, getattr(font, "size", 32) // 6)
+    bbox = draw.multiline_textbbox(
+        (0, 0), wrapped, font=font, spacing=spacing, align="center", stroke_width=stroke_w
+    )
+    tw = int(round(bbox[2] - bbox[0]))
+    th = int(round(bbox[3] - bbox[1]))
+
+    if style["pill"] and style["bg_start"] and style["bg_end"]:
+        box_pad_x = int(hi * 0.08)
+        box_pad_y = int(hi * 0.07)
+        bw = int(min(hi - int(hi * 0.08), tw + box_pad_x * 2))
+        bh = int(min(hi - int(hi * 0.08), th + box_pad_y * 2))
+        bx0 = (hi - bw) // 2
+        by0 = (hi - bh) // 2
+        bx1 = bx0 + bw
+        by1 = by0 + bh
+        radius = min(bw, bh) // 4
+
+        # Subtle drop shadow or neon glow
+        shadow = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+        sdraw = ImageDraw.Draw(shadow)
+        glow_col = style.get("glow") or (0, 0, 0, 125)
+        offset_y = 0 if style.get("glow") else int(hi * 0.015)
+        sdraw.rounded_rectangle(
+            [bx0, by0 + offset_y, bx1, by1 + offset_y], radius=radius, fill=glow_col
+        )
+        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=int(hi * 0.025)))
+        canvas = Image.alpha_composite(canvas, shadow)
+
+        # Gradient rounded rectangle
+        grad = _create_gradient((bw, bh), style["bg_start"], style["bg_end"])
+        mask = Image.new("L", (bw, bh), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, bw - 1, bh - 1], radius=radius, fill=255)
+        pill_layer = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+        pill_layer.paste(grad, (bx0, by0), mask)
+        canvas = Image.alpha_composite(canvas, pill_layer)
+
+        if style["border"]:
+            bdraw = ImageDraw.Draw(canvas)
+            bdraw.rounded_rectangle(
+                [bx0, by0, bx1, by1],
+                radius=radius,
+                outline=style["border"],
+                width=max(4, hi // 110),
+            )
+
+    # Center text accurately using bbox offsets
+    tx = (hi - tw) // 2 - bbox[0]
+    ty = (hi - th) // 2 - bbox[1]
+
+    tdraw = ImageDraw.Draw(canvas)
+    if style_key == "meme":
+        stroke_w = max(stroke_w, int(hi * 0.018))
+    tdraw.multiline_text(
+        (tx, ty),
+        wrapped,
+        font=font,
+        fill=style["text"],
+        spacing=spacing,
+        align="center",
+        stroke_width=stroke_w,
+        stroke_fill=style["stroke"],
+    )
+
+    final_img = canvas.resize((target, target), Image.Resampling.LANCZOS)
+    if custom_emoji:
+        final_img = final_img.filter(ImageFilter.UnsharpMask(radius=0.7, percent=80, threshold=2))
+
+    out_path = os.path.join(output_dir, f"text_sticker_{time.time_ns()}.webp")
+    if custom_emoji:
+        final_img.save(out_path, "WEBP", lossless=True, quality=100, method=6)
+        if os.path.getsize(out_path) > MAX_STATIC_STICKER_BYTES:
+            final_img.save(out_path, "WEBP", quality=95, method=6)
+    else:
+        final_img.save(out_path, "WEBP", quality=95, method=6)
+        if os.path.getsize(out_path) > MAX_STATIC_STICKER_BYTES:
+            final_img.save(out_path, "WEBP", quality=80, method=5)
+    return out_path
+
+
+# ====================================================================
+# PHOTO STICKER EFFECTS (CIRCLE / ROUNDED / WHITE OUTLINE BORDER)
+# ====================================================================
+def apply_photo_effect(
+    input_path: str,
+    output_dir: str,
+    effect: str = "rounded",
+    custom_emoji: bool = False,
+) -> str:
+    """Apply a clean sticker effect (circle, rounded, border) to a photo."""
+    os.makedirs(output_dir, exist_ok=True)
+    target = CUSTOM_EMOJI_SIZE if custom_emoji else STATIC_STICKER_SIZE
+    hi = max(target * 2, 512)
+
+    with Image.open(input_path) as src:
+        img = ImageOps.exif_transpose(src).convert("RGBA")
+
+    if effect == "circle":
+        img = ImageOps.fit(img, (hi - 24, hi - 24), Image.Resampling.LANCZOS)
+        mask = Image.new("L", img.size, 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, img.size[0] - 1, img.size[1] - 1], fill=255)
+        canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+        # Subtle white ring
+        ImageDraw.Draw(canvas).ellipse([4, 4, hi - 5, hi - 5], fill=(255, 255, 255, 245))
+        canvas.paste(img, (12, 12), mask)
+    elif effect == "border":
+        pad = int(hi * 0.06)
+        img.thumbnail((hi - pad * 2, hi - pad * 2), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+        ox = (hi - img.width) // 2
+        oy = (hi - img.height) // 2
+        # Build white border around alpha silhouette
+        alpha = img.getchannel("A")
+        outline_mask = alpha.filter(ImageFilter.MaxFilter(size=max(9, (hi // 36) | 1)))
+        white = Image.new("RGBA", img.size, (255, 255, 255, 255))
+        canvas.paste(white, (ox, oy), outline_mask)
+        canvas.alpha_composite(img, (ox, oy))
+    else:  # rounded
+        img = ImageOps.fit(img, (hi - 20, hi - 20), Image.Resampling.LANCZOS)
+        radius = hi // 6
+        mask = Image.new("L", img.size, 0)
+        ImageDraw.Draw(mask).rounded_rectangle(
+            [0, 0, img.size[0] - 1, img.size[1] - 1], radius=radius, fill=255
+        )
+        canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+        canvas.paste(img, (10, 10), mask)
+
+    final_img = canvas.resize((target, target), Image.Resampling.LANCZOS)
+    if custom_emoji:
+        final_img = final_img.filter(ImageFilter.UnsharpMask(radius=0.7, percent=80, threshold=2))
+
+    out_path = os.path.join(output_dir, f"fx_{effect}_{time.time_ns()}.webp")
+    final_img.save(out_path, "WEBP", quality=95, method=6)
+    return out_path
+
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing from .env")
