@@ -4861,28 +4861,33 @@ async def cmd_top(message: types.Message):
 # ====================================================================
 # Each theme: (Pack Base Title, Source Mode: "pinterest"|"reddit"|"gif", Query/Subreddit, Emoji)
 AUTOPILOT_THEMES = [
-    ("Cute Baby Reactions", "pinterest", "cute baby reaction meme hindi", "👶"),
-    ("Cute Korean Babies", "pinterest", "cute korean baby aesthetic", "🍼"),
+    ("Cute Baby Reactions", "mixed", "cute baby reaction", "👶"),
+    ("Cute Korean Babies", "mixed", "cute korean baby", "🍼"),
     ("Mahabharat Memes", "pinterest", "mahabharat ramayan funny hindi meme", "🙏"),
     ("Desi Hindi Memes", "pinterest", "funny hindi reaction meme sticker", "😂"),
-    ("Cute Couple Aesthetic", "pinterest", "cute couple aesthetic romantic", "💖"),
-    ("Bike & Travel Couple", "pinterest", "couple bike sunset aesthetic travel", "🏍️"),
-    ("Shinchan & Cartoons", "pinterest", "shinchan cute aesthetic wallpaper", "✨"),
-    ("Ghibli Cozy Art", "pinterest", "studio ghibli cozy aesthetic art", "🌿"),
-    ("Anime Couple Love", "pinterest", "anime cute couple aesthetic romantic", "💕"),
-    ("Desi Cat Memes", "pinterest", "funny cat meme hindi reaction", "🐱"),
-    ("Cute Cats & Kittens", "gif", "cute cat", "🐾"),
-    ("Cute Puppies & Pets", "gif", "cute puppy", "🐶"),
+    ("Cute Couple Aesthetic", "mixed", "cute couple romantic hug", "💖"),
+    ("Bike & Travel Couple", "mixed", "couple bike sunset aesthetic", "🏍️"),
+    ("Shinchan & Cartoons", "mixed", "shinchan cute aesthetic", "✨"),
+    ("Ghibli Cozy Art", "mixed", "studio ghibli cozy aesthetic", "🌿"),
+    ("Anime Couple Love", "mixed", "anime cute couple romantic", "💕"),
+    ("Desi Cat Memes", "mixed", "funny cute cat meme", "🐱"),
+    ("Cute Cats & Kittens", "mixed", "cute cat kitten", "🐾"),
+    ("Cute Puppies & Pets", "mixed", "cute puppy dog", "🐶"),
     ("Aesthetic Quotes", "pinterest", "aesthetic life quote wallpaper", "🌸"),
     ("Wedding & Traditional", "pinterest", "indian wedding couple aesthetic art", "💍"),
-    ("Aesthetic Vibes", "pinterest", "aesthetic cozy flower sunset vibe", "🌷"),
-    ("Cricket Attitude", "pinterest", "cricket motivation quote aesthetic", "🏏"),
-    ("Wholesome Love", "gif", "cute heart love", "❤️"),
-    ("Anime Hugs & Smiles", "gif", "anime hug", "🤗"),
+    ("Aesthetic Vibes", "mixed", "aesthetic cozy sunset vibe", "🌷"),
+    ("Cricket Attitude", "mixed", "cricket celebration attitude", "🏏"),
+    ("Wholesome Love", "mixed", "cute heart love hug", "❤️"),
+    ("Anime Hugs & Smiles", "mixed", "anime hug smile", "🤗"),
     ("Desi Meme Templates", "reddit", "DesiMemeTemplates", "🤣"),
     ("Wholesome Memes", "reddit", "wholesomememes", "🥹"),
+    ("Couple Romantic Vid", "mixed", "cute couple romantic kiss hug", "💑"),
+    ("Girls Dance Aesthetic", "mixed", "cute girl dancing aesthetic", "💃"),
+    ("Boys Aesthetic Vid", "mixed", "aesthetic boy cool vibe", "🕺"),
+    ("K-Pop Dance Cute", "mixed", "kpop girl cute dance", "🎶"),
+    ("Girls Aesthetic PFP", "mixed", "cute girl aesthetic portrait", "🎀"),
+    ("Boys Aesthetic PFP", "mixed", "aesthetic boy portrait moody", "🖤"),
 ]
-
 
 async def get_all_autopilot_themes() -> list[tuple[str, str, str, str]]:
     doc = await settings_col.find_one({"_id": "autopilot_custom_themes"}) or {}
@@ -4893,9 +4898,25 @@ async def get_all_autopilot_themes() -> list[tuple[str, str, str, str]]:
 _AUTOPILOT_RUNNING = False
 
 
+_JUNK_IMAGE_WORDS = (
+    "youtube", "ytimg", "top-10", "top10", "top-9", "streaming", "watch-online",
+    "download-site", "tier-list", "gogoanime", "crunchyroll", "vrv", "netflix",
+    "banner", "logo", "favicon", "website", "screenshot", "chart", "ranking",
+    "seasonal-guide", "list-of", "best-anime", "sites-to-watch", "tiktok.com", "fbsbx.com",
+)
+
+
+def _is_junk_image_url(url: str) -> bool:
+    low = (url or "").lower()
+    if any(bad in low for bad in (".svg", ".ico", "base64")):
+        return True
+    return any(w in low for w in _JUNK_IMAGE_WORDS)
+
+
 async def fetch_bing_safe_images(query: str, limit: int = 60, prefer_pinterest: bool = True) -> list[dict]:
-    """Fetch 40-80 high-res SFW images via Bing Images Async (adlt=strict), prioritizing Pinterest pins."""
-    results: list[dict] = []
+    """Fetch high-res SFW Pinterest pins via Bing Images Async (adlt=strict), blocking blog/streaming junk."""
+    pin_results: list[dict] = []
+    other_results: list[dict] = []
     seen: set[str] = set()
     headers = {
         "User-Agent": (
@@ -4904,12 +4925,12 @@ async def fetch_bing_safe_images(query: str, limit: int = 60, prefer_pinterest: 
         ),
         "Accept-Language": "en-US,en;q=0.9",
     }
-    q_full = f"{query} pinterest" if prefer_pinterest and "pinterest" not in query.lower() else query
+    q_full = f"site:pinterest.com {query}" if prefer_pinterest else query
     timeout = aiohttp.ClientTimeout(total=15)
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            for offset in (0, 35):
-                if len(results) >= limit:
+            for offset in (0, 35, 70):
+                if len(pin_results) >= limit:
                     break
                 url = (
                     f"https://www.bing.com/images/async?q={quote_plus(q_full)}"
@@ -4919,22 +4940,24 @@ async def fetch_bing_safe_images(query: str, limit: int = 60, prefer_pinterest: 
                     if resp.status != 200:
                         continue
                     raw = await resp.text()
-                    # Extract direct image URLs from Bing murl metadata
                     murls = re.findall(r'murl&quot;:&quot;(https?://[^&"]+?)&quot;', raw)
                     if not murls:
                         murls = re.findall(r'"murl":"(https?://[^"]+?)"', raw)
                     for img_url in murls:
                         img_url = img_url.replace("\\/", "/")
-                        low = img_url.lower()
-                        if img_url in seen or any(bad in low for bad in (".svg", ".ico", "base64", "tiktok.com", "fbsbx.com")):
+                        if img_url in seen or _is_junk_image_url(img_url):
                             continue
                         seen.add(img_url)
-                        results.append({"url": img_url, "title": query, "kind": "static"})
-                        if len(results) >= limit:
-                            break
+                        entry = {"url": img_url, "title": query, "kind": "static"}
+                        if "pinimg.com" in img_url.lower():
+                            pin_results.append(entry)
+                        else:
+                            other_results.append(entry)
     except Exception as exc:
         logger.warning("Bing SafeSearch fetch failed for %r: %s", query, exc)
-    return results
+    # Strongly prioritize genuine Pinterest pins (i.pinimg.com) first!
+    combined = pin_results + other_results
+    return combined[:limit]
 
 
 async def fetch_ddg_safe_images(query: str, limit: int = 50) -> list[dict]:
@@ -5094,7 +5117,20 @@ async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | N
         pack_num = int(meta.get("packs_created", 0)) + 1
 
         candidates: list[dict] = []
-        if mode == "pinterest":
+        if mode == "mixed":
+            # Fetch BOTH animated GIFs (video stickers) AND Pinterest pins (static stickers) and interleave them!
+            gifs, pins = await asyncio.gather(
+                search_gifs_api(query, limit=target_count),
+                fetch_pinterest_images(query, limit=target_count + 20),
+            )
+            vid_list = [{"url": g["media_url"], "title": g["title"], "kind": "video"} for g in gifs]
+            max_len = max(len(vid_list), len(pins))
+            for i in range(max_len):
+                if i < len(vid_list):
+                    candidates.append(vid_list[i])
+                if i < len(pins):
+                    candidates.append(pins[i])
+        elif mode == "pinterest":
             candidates = await fetch_pinterest_images(query, limit=target_count * 2 + 20)
         elif mode == "reddit":
             candidates = await fetch_reddit_sfw_images(query, limit=target_count * 2 + 10)
@@ -5156,6 +5192,11 @@ async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | N
                         out_p = await convert_video(local_p, temp_dir, custom_emoji=False, wm_text=wm_text, wm_style=wm_style)
                         fmt = StickerFormat.VIDEO
                     else:
+                        # Skip tiny icons or ultra-wide website banners (e.g., blog headers / top-10 lists)
+                        with Image.open(local_p) as _chk:
+                            cw, ch = _chk.size
+                        if min(cw, ch) < 220 or (cw / max(ch, 1)) > 1.85:
+                            return
                         rounded_p = await asyncio.to_thread(apply_photo_effect, local_p, temp_dir, "rounded", False)
                         out_p = await asyncio.to_thread(convert_image, rounded_p, temp_dir, False, wm_text, wm_style)
                         fmt = StickerFormat.STATIC
@@ -5363,7 +5404,7 @@ async def handle_add_ap_theme(message: types.Message, state: FSMContext):
         return
     await settings_col.update_one(
         {"_id": "autopilot_custom_themes"},
-        {"$push": {"themes": [tname[:30], "pinterest", query[:80], "✨"]}},
+        {"$push": {"themes": [tname[:30], "mixed", query[:80], "✨"]}},
         upsert=True,
     )
     await state.clear()
@@ -5431,6 +5472,14 @@ async def cmd_collection(message: types.Message):
         await message.answer("No collection pack yet. It starts with the first pack someone creates.")
         return
     await message.answer(f"🗂 {COLLECTION_TITLE}{TITLE_SUFFIX}\n\n" + "\n".join(lines), disable_web_page_preview=True)
+
+
+@dp.message(Command("ping"))
+async def cmd_ping(message: types.Message):
+    started = time.perf_counter()
+    sent = await message.answer("🏓 <b>Pong!</b>\n⚡ Checking response...", parse_mode="HTML")
+    elapsed = (time.perf_counter() - started) * 1000
+    await sent.edit_text(f"🏓 <b>Pong!</b>\n⚡ Response time: <b>{elapsed:.0f} ms</b>", parse_mode="HTML")
 
 
 # ====================================================================
