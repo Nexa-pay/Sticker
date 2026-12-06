@@ -33,6 +33,7 @@ from aiogram.types import (
     InlineQuery,
     InlineQueryResultGif,
     InputSticker,
+    LinkPreviewOptions,
 )
 from motor.motor_asyncio import AsyncIOMotorClient
 
@@ -42,7 +43,7 @@ import textwrap
 import zipfile
 from typing import Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 try:
     import psutil
@@ -101,6 +102,12 @@ try:
 except ImportError:
     _NudeDetector = None
 
+try:
+    from rembg import new_session as _rembg_new_session, remove as _rembg_remove
+except ImportError:
+    _rembg_new_session = None
+    _rembg_remove = None
+
 # Optional Telegram custom emoji IDs for button icons (preserved intact)
 BUTTON_STYLES_ENABLED = True
 EMOJI_PREMIUM = os.getenv("EMOJI_PREMIUM", "").strip()
@@ -156,6 +163,338 @@ ADD_CONCURRENCY = 6
 CREATE_BATCH_SIZE = 20
 
 
+
+# ====================================================================
+# VIRAL CREATOR ENGINES: AI BG REMOVER, EMOJI GRID, ANIMATED TEXT, QUOTE
+# ====================================================================
+import colorsys
+import math
+
+_REMBG_SESSION = None
+
+
+def _get_rembg_session():
+    global _REMBG_SESSION
+    if _rembg_new_session is None:
+        return None
+    if _REMBG_SESSION is None:
+        logger.info("Loading local rembg (u2netp) AI model for background removal...")
+        _REMBG_SESSION = _rembg_new_session("u2netp")
+        logger.info("rembg AI background remover ready.")
+    return _REMBG_SESSION
+
+
+def remove_bg_and_style(
+    input_path: str,
+    output_dir: str,
+    outline: str = "white",
+    custom_emoji: bool = False,
+) -> str:
+    """Remove background locally via rembg and optionally add a crisp white or neon sticker outline."""
+    if _rembg_remove is None:
+        raise ValueError("AI Background Remover is not installed yet. Run: pip install rembg onnxruntime")
+    os.makedirs(output_dir, exist_ok=True)
+    target = CUSTOM_EMOJI_SIZE if custom_emoji else STATIC_STICKER_SIZE
+    hi = max(target * 2, 512)
+
+    with Image.open(input_path) as src_img:
+        img = ImageOps.exif_transpose(src_img).convert("RGBA")
+
+    session = _get_rembg_session()
+    cutout = _rembg_remove(img, session=session).convert("RGBA")
+
+    # Trim transparent bounding box so the subject fills the sticker nicely
+    bbox = cutout.getbbox()
+    if bbox:
+        cutout = cutout.crop(bbox)
+
+    pad = int(hi * 0.08) if outline != "none" else int(hi * 0.03)
+    cutout.thumbnail((hi - pad * 2, hi - pad * 2), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    ox = (hi - cutout.width) // 2
+    oy = (hi - cutout.height) // 2
+
+    if outline in {"white", "neon"}:
+        alpha = cutout.getchannel("A")
+        ksize = max(11, (hi // 30) | 1)
+        dilated = alpha.filter(ImageFilter.MaxFilter(size=ksize))
+        if outline == "neon":
+            glow = dilated.filter(ImageFilter.GaussianBlur(radius=max(6, hi // 45)))
+            neon_layer = Image.new("RGBA", cutout.size, (0, 245, 255, 255))
+            canvas.paste(neon_layer, (ox, oy), glow)
+            inner = Image.new("RGBA", cutout.size, (255, 255, 255, 255))
+            canvas.paste(inner, (ox, oy), dilated)
+        else:
+            white = Image.new("RGBA", cutout.size, (255, 255, 255, 255))
+            canvas.paste(white, (ox, oy), dilated)
+
+    canvas.alpha_composite(cutout, (ox, oy))
+    final_img = _progressive_downscale(canvas, target)
+    if custom_emoji:
+        final_img = final_img.filter(ImageFilter.UnsharpMask(radius=0.9, percent=120, threshold=2))
+
+    out_path = os.path.join(output_dir, f"bgcut_{time.time_ns()}.webp")
+    if custom_emoji:
+        final_img.save(out_path, "WEBP", lossless=True, exact=True, quality=100, method=6)
+    else:
+        final_img.save(out_path, "WEBP", quality=96, method=6)
+    return out_path
+
+
+def slice_image_to_emoji_grid(input_path: str, output_dir: str, grid_n: int = 3) -> list[str]:
+    """Slice 1 photo into grid_n x grid_n ultra-crisp 100x100 custom emoji WebP tiles."""
+    os.makedirs(output_dir, exist_ok=True)
+    full_size = grid_n * CUSTOM_EMOJI_SIZE
+    with Image.open(input_path) as src_img:
+        img = ImageOps.exif_transpose(src_img).convert("RGBA")
+        # Boost vibrance slightly for small tiles
+        alpha = img.getchannel("A")
+        rgb = ImageEnhance.Color(img.convert("RGB")).enhance(1.18)
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.10)
+        img = rgb.convert("RGBA")
+        img.putalpha(alpha)
+        img = ImageOps.fit(img, (full_size, full_size), Image.Resampling.LANCZOS)
+
+    paths = []
+    for row in range(grid_n):
+        for col in range(grid_n):
+            x0, y0 = col * CUSTOM_EMOJI_SIZE, row * CUSTOM_EMOJI_SIZE
+            tile = img.crop((x0, y0, x0 + CUSTOM_EMOJI_SIZE, y0 + CUSTOM_EMOJI_SIZE))
+            tile = tile.filter(ImageFilter.UnsharpMask(radius=0.8, percent=110, threshold=2))
+            p = os.path.join(output_dir, f"grid_{row}_{col}_{time.time_ns()}.webp")
+            tile.save(p, "WEBP", lossless=True, exact=True, quality=100, method=6)
+            paths.append(p)
+    return paths
+
+
+async def slice_video_to_emoji_grid(input_path: str, output_dir: str, grid_n: int = 2) -> list[str]:
+    """Slice 1 video/GIF into grid_n x grid_n synchronized 100x100 VP9 custom emoji WebM tiles."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise ValueError("FFmpeg not installed.")
+    os.makedirs(output_dir, exist_ok=True)
+    full_sz = grid_n * CUSTOM_EMOJI_SIZE
+    dur = await probe_duration(input_path)
+    pts_filter = ""
+    if 3.0 < dur <= 6.0:
+        pts_filter = f"setpts=PTS/{dur / 2.90:.4f},"
+
+    async def _encode_tile(row: int, col: int) -> str:
+        x0, y0 = col * CUSTOM_EMOJI_SIZE, row * CUSTOM_EMOJI_SIZE
+        out_p = os.path.join(output_dir, f"vgrid_{row}_{col}_{time.time_ns()}.webm")
+        vf = (
+            f"{pts_filter}"
+            f"scale={full_sz}:{full_sz}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={full_sz}:{full_sz},"
+            f"crop={CUSTOM_EMOJI_SIZE}:{CUSTOM_EMOJI_SIZE}:{x0}:{y0},"
+            f"setsar=1,fps=24,format=yuva420p"
+        )
+        async with VIDEO_SEMAPHORE:
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                "-i", input_path, "-t", "2.90", "-an", "-sn", "-dn",
+                "-vf", vf,
+                "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                "-b:v", "260K", "-maxrate", "320K", "-bufsize", "320K",
+                "-crf", "26", "-deadline", "realtime", "-cpu-used", "5",
+                "-row-mt", "1", "-threads", "2", "-auto-alt-ref", "0",
+                "-metadata:s:v:0", "alpha_mode=1", "-f", "webm", out_p,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=90)
+            if proc.returncode != 0 or not os.path.isfile(out_p):
+                raise ValueError("Grid video tile failed: " + stderr.decode(errors="replace")[-300:])
+        return out_p
+
+    tasks = [_encode_tile(r, c) for r in range(grid_n) for c in range(grid_n)]
+    return await asyncio.gather(*tasks)
+
+
+async def render_animated_text_sticker(
+    text: str,
+    output_dir: str,
+    anim_style: str = "rainbow",
+    custom_emoji: bool = False,
+) -> str:
+    """Render a smooth 24fps looping VP9 animated text sticker or 100x100 custom emoji."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise ValueError("FFmpeg not installed.")
+    os.makedirs(output_dir, exist_ok=True)
+    target = CUSTOM_EMOJI_SIZE if custom_emoji else STATIC_STICKER_SIZE
+    fps = 24
+    total_frames = 48  # 2.0s clean loop
+    frames_dir = os.path.join(output_dir, f"anim_frames_{time.time_ns()}")
+    os.makedirs(frames_dir, exist_ok=True)
+
+    hi = max(target * 2, 512)
+    wrapped, font, stroke_w = _wrap_and_fit(
+        text,
+        max_width=int(hi * 0.78),
+        max_height=int(hi * 0.72),
+        start_size=int(hi * 0.25),
+        min_size=int(hi * 0.06),
+    )
+    spacing = max(8, getattr(font, "size", 32) // 6)
+
+    def _gen_frames():
+        probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+        bbox = probe.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing, align="center", stroke_width=stroke_w)
+        tw, th = int(round(bbox[2] - bbox[0])), int(round(bbox[3] - bbox[1]))
+        for f_idx in range(total_frames):
+            t = f_idx / total_frames  # 0..1 loop
+            frame = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+            hue = t
+            r, g, b = [int(c * 255) for c in colorsys.hsv_to_rgb(hue, 0.85, 1.0)]
+            r2, g2, b2 = [int(c * 255) for c in colorsys.hsv_to_rgb((hue + 0.25) % 1.0, 0.85, 0.95)]
+
+            bounce_y = int(math.sin(t * 2 * math.pi) * (hi * 0.035)) if anim_style == "bounce" else 0
+            pulse = 1.0 + 0.05 * math.sin(t * 2 * math.pi) if anim_style == "neon_pulse" else 1.0
+
+            bw = int(min(hi * 0.92, (tw + hi * 0.14) * pulse))
+            bh = int(min(hi * 0.90, (th + hi * 0.12) * pulse))
+            bx0 = (hi - bw) // 2
+            by0 = (hi - bh) // 2 + bounce_y
+            radius = min(bw, bh) // 4
+
+            if anim_style == "neon_pulse":
+                glow = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+                ImageDraw.Draw(glow).rounded_rectangle([bx0, by0, bx0 + bw, by0 + bh], radius=radius, fill=(r, g, b, 190))
+                glow = glow.filter(ImageFilter.GaussianBlur(radius=int(hi * 0.03)))
+                frame = Image.alpha_composite(frame, glow)
+                ImageDraw.Draw(frame).rounded_rectangle(
+                    [bx0, by0, bx0 + bw, by0 + bh], radius=radius, fill=(14, 18, 34, 240), outline=(r, g, b, 255), width=max(5, hi // 90)
+                )
+                txt_fill = (r, g, b, 255)
+            else:
+                grad = _create_gradient((bw, bh), (r, g, b), (r2, g2, b2))
+                mask = Image.new("L", (bw, bh), 0)
+                ImageDraw.Draw(mask).rounded_rectangle([0, 0, bw - 1, bh - 1], radius=radius, fill=255)
+                pill = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+                pill.paste(grad, (bx0, by0), mask)
+                frame = Image.alpha_composite(frame, pill)
+                txt_fill = (255, 255, 255, 255)
+
+            tx = (hi - tw) // 2 - bbox[0]
+            ty = (hi - th) // 2 - bbox[1] + bounce_y
+            ImageDraw.Draw(frame).multiline_text(
+                (tx, ty), wrapped, font=font, fill=txt_fill, spacing=spacing,
+                align="center", stroke_width=max(3, stroke_w), stroke_fill=(15, 10, 30, 220),
+            )
+            small = frame.resize((target, target), Image.Resampling.LANCZOS)
+            small.save(os.path.join(frames_dir, f"f_{f_idx:03d}.png"), "PNG")
+
+    await asyncio.to_thread(_gen_frames)
+    out_webm = os.path.join(output_dir, f"anim_txt_{time.time_ns()}.webm")
+    async with VIDEO_SEMAPHORE:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+            "-framerate", str(fps),
+            "-i", os.path.join(frames_dir, "f_%03d.png"),
+            "-t", "2.90",
+            "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+            "-b:v", "380K", "-maxrate", "460K", "-bufsize", "460K",
+            "-crf", "26", "-deadline", "realtime", "-cpu-used", "5",
+            "-row-mt", "1", "-threads", "2", "-auto-alt-ref", "0",
+            "-metadata:s:v:0", "alpha_mode=1", "-f", "webm", out_webm,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=90)
+        if proc.returncode != 0 or not os.path.isfile(out_webm):
+            raise ValueError("Animated text render failed: " + stderr.decode(errors="replace")[-300:])
+    shutil.rmtree(frames_dir, ignore_errors=True)
+    return out_webm
+
+
+def render_quote_sticker(
+    author_name: str,
+    quote_text: str,
+    output_dir: str,
+    avatar_path: str | None = None,
+) -> str:
+    """Render a sleek Telegram dark-mode chat quote bubble sticker (512x512 WebP)."""
+    os.makedirs(output_dir, exist_ok=True)
+    hi = 1024
+    canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+
+    name = (author_name or "User").strip()[:28]
+    body = (quote_text or "").strip()[:240]
+    if not body:
+        body = "Hello!"
+
+    av_size = 136
+    av_x = 36
+    bubble_x = av_x + av_size + 24
+    max_bub_w = hi - bubble_x - 36
+
+    name_font = _load_font(42)
+    body_font = _load_font(44)
+    wrapped_body = "\n".join(textwrap.fill(line, width=22) for line in body.splitlines() if line.strip()) or body
+
+    probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    nb = probe.textbbox((0, 0), name, font=name_font)
+    bb = probe.multiline_textbbox((0, 0), wrapped_body, font=body_font, spacing=14)
+    nw, nh = int(nb[2] - nb[0]), int(nb[3] - nb[1])
+    bw_txt, bh_txt = int(bb[2] - bb[0]), int(bb[3] - bb[1])
+
+    pad_x, pad_y = 42, 34
+    bub_w = min(max_bub_w, max(nw, bw_txt) + pad_x * 2 + 20)
+    bub_h = min(hi - 80, nh + 22 + bh_txt + pad_y * 2)
+    bub_y = (hi - bub_h) // 2
+
+    # Soft shadow
+    shadow = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle(
+        [bubble_x, bub_y + 10, bubble_x + bub_w, bub_y + bub_h + 10], radius=46, fill=(0, 0, 0, 120)
+    )
+    canvas = Image.alpha_composite(canvas, shadow.filter(ImageFilter.GaussianBlur(radius=18)))
+
+    # Dark Telegram bubble
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle(
+        [bubble_x, bub_y, bubble_x + bub_w, bub_y + bub_h],
+        radius=46,
+        fill=(24, 34, 48, 248),
+        outline=(75, 110, 155, 120),
+        width=4,
+    )
+
+    # Avatar circle aligned with bottom of bubble
+    av_y = bub_y + bub_h - av_size
+    av_img = None
+    if avatar_path and os.path.isfile(avatar_path):
+        try:
+            with Image.open(avatar_path) as im:
+                av_img = ImageOps.fit(im.convert("RGBA"), (av_size, av_size), Image.Resampling.LANCZOS)
+        except Exception:
+            av_img = None
+
+    av_mask = Image.new("L", (av_size, av_size), 0)
+    ImageDraw.Draw(av_mask).ellipse([0, 0, av_size - 1, av_size - 1], fill=255)
+    if av_img is None:
+        av_img = _create_gradient((av_size, av_size), (88, 101, 242), (235, 69, 158))
+        init_ch = (name[0].upper() if name else "U")
+        ifont = _load_font(64)
+        ib = ImageDraw.Draw(av_img).textbbox((0, 0), init_ch, font=ifont)
+        ImageDraw.Draw(av_img).text(
+            ((av_size - (ib[2] - ib[0])) // 2 - ib[0], (av_size - (ib[3] - ib[1])) // 2 - ib[1]),
+            init_ch, font=ifont, fill=(255, 255, 255, 255),
+        )
+    canvas.paste(av_img, (av_x, av_y), av_mask)
+
+    # Author name (vibrant cyan) + quote text
+    d.text((bubble_x + pad_x - nb[0], bub_y + pad_y - nb[1]), name, font=name_font, fill=(96, 195, 255, 255))
+    d.multiline_text(
+        (bubble_x + pad_x - bb[0], bub_y + pad_y + nh + 22 - bb[1]),
+        wrapped_body, font=body_font, fill=(245, 248, 255, 255), spacing=14,
+    )
+
+    final_img = canvas.resize((STATIC_STICKER_SIZE, STATIC_STICKER_SIZE), Image.Resampling.LANCZOS)
+    out_path = os.path.join(output_dir, f"quote_{time.time_ns()}.webp")
+    final_img.save(out_path, "WEBP", quality=95, method=6)
+    return out_path
+
+
 # ====================================================================
 # NSFW SHIELD (LOCAL AI NUDENET + KEYWORD FILTER + AUTO-STRIKE)
 # ====================================================================
@@ -170,9 +509,14 @@ _NSFW_EXPLICIT_CLASSES = {
 
 _NSFW_WORD_RE = re.compile(
     r"\b("
+    # Explicit / NSFW
     r"nsfw|porn|porno|xxx|hentai|nude|nudes|naked|boobs|tits|pussy|dick|cock|penis|vagina|"
     r"cum|jizz|blowjob|handjob|milf|bdsm|fetish|ecchi|r18|18\+|onlyfans|sex|sexy\s*nude|"
-    r"fuck|fucking|anal|orgasm|erotic|lewd|ahegao|rule34|r34|yiff|futa|chut|lund|randi|chudai"
+    r"fuck|fucking|anal|orgasm|erotic|lewd|ahegao|rule34|r34|yiff|futa|chut|lund|randi|chudai|"
+    # Abuse, slurs, harassment, violence, gore, self-harm
+    r"madarchod|bhenchod|bhosdike|chutiya|harami|kamina|gandu|mc|bc|bitch|whore|slut|bastard|"
+    r"suicide|selfharm|self\s*harm|kill\s*yourself|kys|murder|gore|bloody|behead|torture|"
+    r"rape|molest|abuse|terrorist|isis|nazi|hitler|cocaine|heroin|meth|drugs"
     r")\b",
     re.IGNORECASE,
 )
@@ -387,8 +731,31 @@ def build_watermark_overlay(
 # ====================================================================
 # STATIC IMAGE CONVERSION (HIGH QUALITY FOR STICKERS & CUSTOM EMOJIS)
 # ====================================================================
-def convert_image(input_path: str, output_dir: str, custom_emoji: bool = False, wm_text: str | None = None, wm_style: str = 'top_left') -> str:
-    """Convert an image into a crisp Telegram-compliant WebP sticker or 100x100 custom emoji."""
+def _progressive_downscale(image: Image.Image, target: int) -> Image.Image:
+    """Step-down Lanczos resizing (halving gradually) to preserve micro-detail and prevent muddy edges."""
+    img = image
+    while max(img.width, img.height) > target * 2:
+        new_w = max(target, img.width // 2)
+        new_h = max(target, img.height // 2)
+        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    img.thumbnail((target, target), Image.Resampling.LANCZOS)
+    return img
+
+
+def convert_image(
+    input_path: str,
+    output_dir: str,
+    custom_emoji: bool = False,
+    wm_text: str | None = None,
+    wm_style: str = "top_left",
+) -> str:
+    """Convert an image into an ultra-crisp Telegram WebP sticker or 100x100 custom emoji.
+
+    For 100x100 custom emojis:
+    - Progressive multi-step Lanczos downscaling avoids detail mushing
+    - Color vibrance (+20%), contrast (+12%), and crisp UnsharpMask keep neon/dark art vivid
+    - Lossless exact=True WebP eliminates 4:2:0 chroma blur on small text & bright edges
+    """
     os.makedirs(output_dir, exist_ok=True)
     target = CUSTOM_EMOJI_SIZE if custom_emoji else STATIC_STICKER_SIZE
     output_path = os.path.join(output_dir, f"converted_{time.time_ns()}.webp")
@@ -398,12 +765,24 @@ def convert_image(input_path: str, output_dir: str, custom_emoji: bool = False, 
             image = ImageOps.exif_transpose(source).convert("RGBA")
 
             if custom_emoji:
-                # High-quality Lanczos resize for 100x100 custom emoji
-                image.thumbnail((target, target), Image.Resampling.LANCZOS)
-                # Subtle unsharp mask preserves fine detail at 100x100
-                image = image.filter(ImageFilter.UnsharpMask(radius=0.8, percent=85, threshold=2))
+                # Preserve alpha channel while boosting RGB vibrance & contrast
+                alpha = image.getchannel("A")
+                rgb = image.convert("RGB")
+                rgb = ImageEnhance.Color(rgb).enhance(1.22)
+                rgb = ImageEnhance.Contrast(rgb).enhance(1.12)
+                image = rgb.convert("RGBA")
+                image.putalpha(alpha)
+
+                # Progressive downscale to 100x100 + crisp detail sharpening
+                image = _progressive_downscale(image, target)
+                alpha_s = image.getchannel("A")
+                rgb_s = image.convert("RGB")
+                rgb_s = rgb_s.filter(ImageFilter.UnsharpMask(radius=1.0, percent=135, threshold=2))
+                rgb_s = ImageEnhance.Sharpness(rgb_s).enhance(1.20)
+                image = rgb_s.convert("RGBA")
+                image.putalpha(alpha_s)
             else:
-                image.thumbnail((target, target), Image.Resampling.LANCZOS)
+                image = _progressive_downscale(image, target)
 
             canvas = Image.new("RGBA", (target, target), (0, 0, 0, 0))
             offset = ((target - image.width) // 2, (target - image.height) // 2)
@@ -417,17 +796,17 @@ def convert_image(input_path: str, output_dir: str, custom_emoji: bool = False, 
 
             try:
                 if custom_emoji:
-                    # Try lossless WebP first for razor-sharp 100x100 custom emojis
-                    canvas.save(temp_output, "WEBP", lossless=True, quality=100, method=6)
+                    # Exact lossless WebP = zero chroma subsampling blur
+                    canvas.save(temp_output, "WEBP", lossless=True, exact=True, quality=100, method=6)
                     if os.path.getsize(temp_output) > MAX_STATIC_STICKER_BYTES:
-                        canvas.save(temp_output, "WEBP", quality=96, method=6)
+                        canvas.save(temp_output, "WEBP", quality=98, method=6)
                 else:
-                    canvas.save(temp_output, "WEBP", quality=95, method=6)
+                    canvas.save(temp_output, "WEBP", quality=96, method=6)
 
                 if os.path.getsize(temp_output) > MAX_STATIC_STICKER_BYTES:
-                    canvas.save(temp_output, "WEBP", quality=82, method=5)
+                    canvas.save(temp_output, "WEBP", quality=84, method=5)
                 if os.path.getsize(temp_output) > MAX_STATIC_STICKER_BYTES:
-                    canvas.save(temp_output, "WEBP", quality=68, method=4)
+                    canvas.save(temp_output, "WEBP", quality=70, method=4)
                 if os.path.getsize(temp_output) > MAX_STATIC_STICKER_BYTES:
                     raise ValueError("Converted WebP exceeds Telegram's 512 KB static sticker limit.")
 
@@ -1059,6 +1438,7 @@ db = mongo_client[DB_NAME]
 users_col = db["users"]
 settings_col = db["settings"]
 packs_col = db["packs"]
+autopilot_seen_col = db["autopilot_seen"]
 
 # Runtime bot settings cache (backed by MongoDB)
 _BOT_CONFIG_CACHE: dict | None = None
@@ -1081,6 +1461,9 @@ async def get_bot_config() -> dict:
         "watermark_text": doc.get("watermark_text", WATERMARK_TEXT),
         "watermark_style": doc.get("watermark_style", WATERMARK_STYLE),
         "nsfw_guard": doc.get("nsfw_guard", NSFW_GUARD_ENABLED),
+        "autopilot_enabled": doc.get("autopilot_enabled", True),
+        "autopilot_hours": int(doc.get("autopilot_hours", 6)),
+        "autopilot_pack_size": int(doc.get("autopilot_pack_size", 12)),
     }
     _BOT_CONFIG_CACHE = cfg
     return cfg
@@ -1142,6 +1525,22 @@ class EmojiIDStates(StatesGroup):
 
 class GifSearchStates(StatesGroup):
     waiting_for_query = State()
+
+
+class BgRemoveStates(StatesGroup):
+    waiting_for_photo = State()
+    waiting_for_outline = State()
+    waiting_for_target = State()
+
+
+class EmojiGridStates(StatesGroup):
+    waiting_for_media = State()
+    waiting_for_grid_size = State()
+    waiting_for_title = State()
+
+
+class QuoteStates(StatesGroup):
+    waiting_for_message = State()
 
 
 # ====================================================================
@@ -1414,10 +1813,15 @@ def user_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [make_button(" Create / Clone Sticker Pack", "menu_create", STYLE_SUCCESS, EMOJI_STICKER or None)],
         [
-            make_button("🔎 Search GIFs / Memes", "menu_gif_search", STYLE_PRIMARY),
+            make_button("✂️ AI BG Remove", "menu_bg_remove", STYLE_PRIMARY),
+            make_button("🧩 Emoji Grid 3×3", "menu_emoji_grid", STYLE_PRIMARY),
         ],
         [
-            make_button("✍️ Text Sticker", "menu_text_sticker", STYLE_PRIMARY),
+            make_button("✍️ Text / Anim Sticker", "menu_text_sticker", STYLE_PRIMARY),
+            make_button("💬 Quote Sticker", "menu_quote_sticker", STYLE_PRIMARY),
+        ],
+        [
+            make_button("🔎 Search GIFs / Memes", "menu_gif_search", STYLE_PRIMARY),
             make_button("🎨 Photo Effects", "menu_photo_fx", STYLE_PRIMARY),
         ],
         [
@@ -1425,7 +1829,7 @@ def user_keyboard():
             make_button(" Get Emoji ID", "menu_emoji_id", STYLE_PRIMARY, EMOJI_CUSTOM or EMOJI_PREMIUM or None),
         ],
         [
-            make_button("📢 Channel", url=FORCE_JOIN_LINK, style=STYLE_PRIMARY),
+            make_button("🎁 Invite & Leaderboard", "menu_referrals", STYLE_SUCCESS),
             make_button("📞 Owner", url=OWNER_CONTACT, style=STYLE_PRIMARY),
         ],
     ])
@@ -1451,8 +1855,12 @@ def admin_keyboard(role: str):
             make_button("📦 My Packs", "menu_my_packs", STYLE_PRIMARY),
         ],
         [
-            make_button("✍️ Text Sticker", "menu_text_sticker", STYLE_PRIMARY),
-            make_button("🎨 Photo Effects", "menu_photo_fx", STYLE_PRIMARY),
+            make_button("✂️ AI BG Remove", "menu_bg_remove", STYLE_PRIMARY),
+            make_button("🧩 Emoji Grid 3×3", "menu_emoji_grid", STYLE_PRIMARY),
+        ],
+        [
+            make_button("✍️ Text / Anim Sticker", "menu_text_sticker", STYLE_PRIMARY),
+            make_button("💬 Quote Sticker", "menu_quote_sticker", STYLE_PRIMARY),
         ],
         [make_button(" Get Custom Emoji ID", "menu_emoji_id", STYLE_PRIMARY, EMOJI_CUSTOM or EMOJI_PREMIUM or None)],
     ])
@@ -1512,6 +1920,9 @@ async def settings_keyboard():
         [make_button(f"Channel Auto-Post: {post}", "cfg_toggle_autopost", STYLE_SUCCESS if cfg["auto_post"] else STYLE_DANGER)],
         [make_button(f"Showcase Collection: {coll}", "cfg_toggle_collection", STYLE_SUCCESS if cfg["collection_enabled"] else STYLE_DANGER)],
         [make_button(f"Maintenance Mode: {maint}", "cfg_toggle_maint", STYLE_DANGER if cfg["maintenance"] else STYLE_SUCCESS)],
+        [
+            make_button(f"🤖 Autopilot Cute Packs: {'ON ✅' if cfg.get('autopilot_enabled', True) else 'OFF ❌'} ({cfg.get('autopilot_hours', 6)}h)", "cfg_autopilot_menu", STYLE_SUCCESS if cfg.get('autopilot_enabled', True) else STYLE_DANGER),
+        ],
         [
             make_button("🧹 Clean Temp Disk", "cfg_clean_tmp", STYLE_PRIMARY),
             make_button("📡 Test Channel", "cfg_test_channel", STYLE_PRIMARY),
@@ -1916,22 +2327,22 @@ async def post_to_channel(all_stickers: list, pack_name: str, pack_title: str, s
     chat_id = normalize_channel_id(POST_CHANNEL)
     try:
         if sticker_type == "custom_emoji":
-            # Pick random custom emojis that have a custom_emoji_id
-            valid = [s for s in all_stickers if getattr(s, "custom_emoji_id", None)]
-            if not valid:
-                return
-            sample_size = min(EMOJI_POST_COUNT, len(valid))
-            chosen = random.sample(valid, sample_size)
-            emoji_line = " ".join(
-                f'<tg-emoji emoji-id="{s.custom_emoji_id}">{html.escape(sticker_emoji(s))}</tg-emoji>'
-                for s in chosen
-            )
-            await tg_call(lambda: bot.send_message(
-                chat_id=chat_id,
-                text=emoji_line,
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            ))
+            # Clean native Telegram "VIEW EMOJI" preview card ONLY — no visible link, no extra text, no button
+            url = pack_url_for(pack_name, sticker_type)
+            try:
+                await tg_call(lambda: bot.send_message(
+                    chat_id=chat_id,
+                    text=f'<a href="{url}">&#8288;</a>',
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(url=url, is_disabled=False),
+                ))
+            except TelegramBadRequest:
+                await tg_call(lambda: bot.send_message(
+                    chat_id=chat_id,
+                    text=f'<a href="{url}">✨</a>',
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(url=url, is_disabled=False),
+                ))
             return
 
         # Standard sticker pack: send 1 random sticker, NO button!
@@ -1963,6 +2374,16 @@ async def cmd_start(message: types.Message, state: FSMContext):
     role = await get_role(message.from_user.id, message.from_user.username)
     await state.clear()
     parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1 and parts[1].startswith("ref_"):
+        try:
+            ref_id = int(parts[1].removeprefix("ref_"))
+            if ref_id != message.from_user.id:
+                u_doc = await users_col.find_one({"user_id": message.from_user.id}, {"referred_by": 1})
+                if u_doc and not u_doc.get("referred_by"):
+                    await users_col.update_one({"user_id": message.from_user.id}, {"$set": {"referred_by": ref_id}})
+                    await users_col.update_one({"user_id": ref_id}, {"$inc": {"referrals": 1}})
+        except Exception:
+            pass
     if len(parts) > 1 and parts[1].startswith("gif_"):
         gid = parts[1].removeprefix("gif_")
         item = _GIF_CACHE.get(gid)
@@ -2269,6 +2690,10 @@ async def settings_callbacks(callback: types.CallbackQuery, state: FSMContext):
         removed, reclaimed = cleanup_stale_temp_dirs(max_age_seconds=0)
         mb = reclaimed / (1024 * 1024)
         await callback.answer(f"🧹 Cleaned {removed} temp folders ({mb:.2f} MB freed).", show_alert=True)
+        return
+    elif action == "autopilot_menu":
+        await callback.answer()
+        await _send_autopilot_menu(callback.message)
         return
     elif action == "test_channel":
         await callback.answer("Running channel check...")
@@ -3156,6 +3581,11 @@ async def run_clone(message: types.Message, state: FSMContext):
         buttons.append([
             make_button("➕ Add More to This Pack", f"pack_add:{packs[-1]['name']}", STYLE_PRIMARY)
         ])
+        share_txt = quote_plus(f"Check out my new sticker pack! Create yours free with @{bot_info.username}")
+        share_url = f"https://t.me/share/url?url={quote_plus(first_url)}&text={share_txt}"
+        buttons.append([
+            make_button("📤 Share Pack with Friends", url=share_url, style=STYLE_SUCCESS),
+        ])
         buttons.append([
             make_button("📦 My Packs", "menu_my_packs", STYLE_PRIMARY),
             make_button("🏠 Menu", "back_panel", STYLE_PRIMARY),
@@ -3463,6 +3893,9 @@ async def text_sticker_receive_text(message: types.Message, state: FSMContext):
         [make_button(meta["label"], f"txt_style:{key}", STYLE_PRIMARY)]
         for key, meta in TEXT_STYLES.items()
     ]
+    rows.append([make_button("✨ Animated: Rainbow Wave (Video)", "txt_style:anim_rainbow", STYLE_SUCCESS)])
+    rows.append([make_button("⚡ Animated: Neon Pulse (Video)", "txt_style:anim_neon_pulse", STYLE_SUCCESS)])
+    rows.append([make_button("🎈 Animated: Bounce Loop (Video)", "txt_style:anim_bounce", STYLE_SUCCESS)])
     rows.append([make_button("❌ Cancel", "cancel_operation", STYLE_DANGER)])
     await message.answer(
         "🎨 Choose a visual style for your text sticker:",
@@ -3495,11 +3928,19 @@ async def text_sticker_generate(callback: types.CallbackQuery, state: FSMContext
     temp_dir = data.get("txt_temp_dir") or tempfile.mkdtemp(prefix="txt_sticker_")
 
     try:
-        out_path = render_text_sticker(txt, temp_dir, style_key=style_key, custom_emoji=(target_type == "custom_emoji"))
-        await state.update_data(txt_temp_dir=temp_dir, txt_out_path=out_path, txt_target_type=target_type)
-        await state.set_state(TextStickerStates.ready_to_save)
-
-        await callback.message.answer_sticker(FSInputFile(out_path))
+        if style_key.startswith("anim_"):
+            anim_mode = style_key.removeprefix("anim_")
+            wait_m = await callback.message.answer("🎬 Rendering 24fps animated text sticker...")
+            out_path = await render_animated_text_sticker(txt, temp_dir, anim_style=anim_mode, custom_emoji=(target_type == "custom_emoji"))
+            await wait_m.delete()
+            await state.update_data(txt_temp_dir=temp_dir, txt_out_path=out_path, txt_target_type=target_type, txt_is_video=True)
+            await state.set_state(TextStickerStates.ready_to_save)
+            await callback.message.answer_sticker(FSInputFile(out_path))
+        else:
+            out_path = render_text_sticker(txt, temp_dir, style_key=style_key, custom_emoji=(target_type == "custom_emoji"))
+            await state.update_data(txt_temp_dir=temp_dir, txt_out_path=out_path, txt_target_type=target_type, txt_is_video=False)
+            await state.set_state(TextStickerStates.ready_to_save)
+            await callback.message.answer_sticker(FSInputFile(out_path))
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [make_button("📦 Save to New Pack", "txt_save_new", STYLE_SUCCESS)],
             [make_button("➕ Add to My Last Pack", "txt_save_last", STYLE_PRIMARY)],
@@ -3555,9 +3996,10 @@ async def text_sticker_save_last(callback: types.CallbackQuery, state: FSMContex
         await callback.answer("No matching pack found — tap 'Save to New Pack'!", show_alert=True)
         return
     try:
+        fmt = StickerFormat.VIDEO if str(out_path).endswith(".webm") else StickerFormat.STATIC
         input_sticker = InputSticker(
             sticker=FSInputFile(out_path),
-            format=StickerFormat.STATIC,
+            format=fmt,
             emoji_list=[DEFAULT_EMOJI],
         )
         await tg_call(lambda: bot.add_sticker_to_set(
@@ -4021,6 +4463,731 @@ async def inline_gif_search(inline_query: InlineQuery):
     await inline_query.answer(results, cache_time=60, is_personal=False)
 
 
+
+# ====================================================================
+# EXTRA FEATURE 4: LOCAL AI BACKGROUND REMOVER (rembg)
+# ====================================================================
+@dp.callback_query(F.data == "menu_bg_remove")
+async def menu_bg_remove(callback: types.CallbackQuery, state: FSMContext):
+    if not await guard_access(callback):
+        return
+    await _cleanup_state_temp(state)
+    await state.set_state(BgRemoveStates.waiting_for_photo)
+    await callback.message.answer(
+        "✂️ <b>AI Background Remover → Sticker / Custom Emoji</b>\n\n"
+        "Send any photo, selfie, anime pic, or meme — I'll cut out the background locally with AI "
+        "and turn it into a clean transparent sticker or emoji!",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.message(BgRemoveStates.waiting_for_photo, F.photo | F.document)
+async def bg_remove_receive(message: types.Message, state: FSMContext):
+    if not await guard_access(message):
+        return
+    temp_dir = tempfile.mkdtemp(prefix="elite_creator_")
+    try:
+        path, kind = await save_message_media(message, temp_dir)
+        if kind != "static":
+            raise ValueError("Please send a photo/image.")
+        cfg = await get_bot_config()
+        if cfg.get("nsfw_guard", True) and not await is_staff(message.from_user.id, message.from_user.username):
+            flagged, reason = await is_media_nsfw(path, temp_dir)
+            if flagged:
+                await record_nsfw_strike(message.from_user, f"bg_remove: {reason}")
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                await message.answer("🚫 Blocked: NSFW content is not allowed.")
+                await state.clear()
+                return
+        await state.update_data(bg_src=path, fx_temp_dir=temp_dir)
+        await state.set_state(BgRemoveStates.waiting_for_outline)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [make_button("✨ White Sticker Outline (Best)", "bg_out:white", STYLE_SUCCESS)],
+            [make_button("⚡ Cyan Neon Glow Outline", "bg_out:neon", STYLE_PRIMARY)],
+            [make_button("🧼 Clean Transparent Cutout", "bg_out:none", STYLE_PRIMARY)],
+            [make_button("❌ Cancel", "cancel_operation", STYLE_DANGER)],
+        ])
+        await message.answer("🎨 Choose cutout border style:", reply_markup=kb)
+    except Exception as exc:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        await message.answer(f"❌ {str(exc)[:300]}")
+
+
+@dp.callback_query(BgRemoveStates.waiting_for_outline, F.data.startswith("bg_out:"))
+async def bg_remove_outline(callback: types.CallbackQuery, state: FSMContext):
+    outline = callback.data.split(":", 1)[1]
+    await state.update_data(bg_outline=outline)
+    await state.set_state(BgRemoveStates.waiting_for_target)
+    await callback.message.answer(
+        "🧩 Choose output format:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [make_button(" Standard Sticker (512×512)", "bg_target:regular", STYLE_SUCCESS, EMOJI_STICKER or None)],
+            [make_button(" Custom Emoji (100×100)", "bg_target:custom_emoji", STYLE_PRIMARY, EMOJI_CUSTOM or EMOJI_PREMIUM or None)],
+        ]),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(BgRemoveStates.waiting_for_target, F.data.startswith("bg_target:"))
+async def bg_remove_run(callback: types.CallbackQuery, state: FSMContext):
+    target_type = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    src_p = data.get("bg_src")
+    temp_dir = data.get("fx_temp_dir")
+    outline = data.get("bg_outline", "white")
+    wait_m = await callback.message.answer("✂️ Removing background with local AI...")
+    await callback.answer()
+    try:
+        out_path = await asyncio.to_thread(
+            remove_bg_and_style, src_p, temp_dir, outline=outline, custom_emoji=(target_type == "custom_emoji")
+        )
+        await wait_m.delete()
+        await callback.message.answer_sticker(FSInputFile(out_path))
+        await state.update_data(txt_temp_dir=temp_dir, txt_out_path=out_path, txt_target_type=target_type)
+        await state.set_state(TextStickerStates.ready_to_save)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [make_button("📦 Save to New Pack", "txt_save_new", STYLE_SUCCESS)],
+            [make_button("➕ Add to My Last Pack", "txt_save_last", STYLE_PRIMARY)],
+            [make_button("🏠 Menu", "back_panel", STYLE_PRIMARY)],
+        ])
+        await callback.message.answer("✨ AI Cutout ready! Save it to a pack?", reply_markup=kb)
+    except Exception as exc:
+        await wait_m.edit_text(f"❌ AI Background Removal failed:\n{str(exc)[:400]}")
+
+
+# ====================================================================
+# EXTRA FEATURE 5: EMOJI GRID MOSAIC (2x2 & 3x3 GIANT EMOJI ART)
+# ====================================================================
+@dp.callback_query(F.data == "menu_emoji_grid")
+async def menu_emoji_grid(callback: types.CallbackQuery, state: FSMContext):
+    if not await guard_access(callback):
+        return
+    await _cleanup_state_temp(state)
+    await state.set_state(EmojiGridStates.waiting_for_media)
+    await callback.message.answer(
+        "🧩 <b>HD Emoji Grid Mosaic (2×2 or 3×3)</b>\n\n"
+        "Send <b>1 photo or short video/GIF</b> — I'll slice it into a synchronized <b>2×2 (4 emojis)</b> "
+        "or <b>3×3 (9 emojis)</b> HD Custom Emoji pack so detailed artwork looks razor-sharp in Telegram chats!",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.message(EmojiGridStates.waiting_for_media, F.photo | F.video | F.animation | F.document)
+async def emoji_grid_receive(message: types.Message, state: FSMContext):
+    if not await guard_access(message):
+        return
+    temp_dir = tempfile.mkdtemp(prefix="elite_creator_")
+    try:
+        path, kind = await save_message_media(message, temp_dir)
+        if kind not in {"static", "video"}:
+            raise ValueError("Send a photo, video, or GIF.")
+        cfg = await get_bot_config()
+        if cfg.get("nsfw_guard", True) and not await is_staff(message.from_user.id, message.from_user.username):
+            flagged, reason = await is_media_nsfw(path, temp_dir)
+            if flagged:
+                await record_nsfw_strike(message.from_user, f"emoji_grid: {reason}")
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                await message.answer("🚫 Blocked: NSFW content is not allowed.")
+                await state.clear()
+                return
+        await state.update_data(grid_src=path, grid_kind=kind, temp_dir=temp_dir)
+        await state.set_state(EmojiGridStates.waiting_for_grid_size)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [make_button("🔲 2×2 Grid (4 Emojis — 200×200 HD)", "grid_sz:2", STYLE_PRIMARY)],
+            [make_button("🔳 3×3 Grid (9 Emojis — 300×300 Ultra HD)", "grid_sz:3", STYLE_SUCCESS)],
+            [make_button("❌ Cancel", "cancel_operation", STYLE_DANGER)],
+        ])
+        await message.answer("📐 Choose your Emoji Mosaic grid size:", reply_markup=kb)
+    except Exception as exc:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        await message.answer(f"❌ {str(exc)[:300]}")
+
+
+@dp.callback_query(EmojiGridStates.waiting_for_grid_size, F.data.startswith("grid_sz:"))
+async def emoji_grid_size(callback: types.CallbackQuery, state: FSMContext):
+    grid_n = int(callback.data.split(":", 1)[1])
+    await state.update_data(grid_n=grid_n)
+    await state.set_state(EmojiGridStates.waiting_for_title)
+    await callback.message.answer(
+        f"📝 Send a name for your <b>{grid_n}×{grid_n} Emoji Mosaic</b> pack (saved as <b>name{html.escape(TITLE_SUFFIX)}</b>):",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.message(EmojiGridStates.waiting_for_title, F.text)
+async def emoji_grid_build(message: types.Message, state: FSMContext):
+    raw = strip_brand(message.text)
+    if not raw or len(raw) > MAX_USER_TITLE:
+        await message.answer(f"❌ Keep the pack name between 1 and {MAX_USER_TITLE} characters.")
+        return
+    data = await state.get_data()
+    src_p = data.get("grid_src")
+    kind = data.get("grid_kind", "static")
+    grid_n = int(data.get("grid_n", 3))
+    temp_dir = data.get("temp_dir") or tempfile.mkdtemp(prefix="elite_creator_")
+    status = await message.answer(f"🧩 Slicing into {grid_n}×{grid_n} ({grid_n * grid_n} HD emojis)...")
+
+    try:
+        if kind == "video":
+            tile_paths = await slice_video_to_emoji_grid(src_p, temp_dir, grid_n=grid_n)
+            fmt = StickerFormat.VIDEO
+        else:
+            tile_paths = await asyncio.to_thread(slice_image_to_emoji_grid, src_p, temp_dir, grid_n)
+            fmt = StickerFormat.STATIC
+
+        inputs = [
+            InputSticker(sticker=FSInputFile(p), format=fmt, emoji_list=[DEFAULT_EMOJI])
+            for p in tile_paths
+        ]
+        bot_info = await tg_call(bot.get_me)
+        title = brand_title(raw)
+        pack_name = None
+        for _ in range(5):
+            candidate = make_short_name(raw, bot_info.username)
+            try:
+                await tg_call(lambda n=candidate: bot.create_new_sticker_set(
+                    user_id=message.from_user.id,
+                    name=n,
+                    title=title,
+                    stickers=inputs,
+                    sticker_type="custom_emoji",
+                    needs_repainting=False,
+                ))
+                pack_name = candidate
+                break
+            except TelegramBadRequest as exc:
+                if "SHORT_NAME_OCCUPIED" in str(exc).upper():
+                    continue
+                raise
+        if not pack_name:
+            raise ValueError("Could not allocate a pack link name.")
+
+        real = await tg_call(lambda: bot.get_sticker_set(name=pack_name))
+        now = int(time.time())
+        await packs_col.update_one(
+            {"name": pack_name},
+            {"$set": {"name": pack_name, "title": title, "user_id": message.from_user.id, "sticker_type": "custom_emoji", "count": len(real.stickers), "updated_at": now}, "$setOnInsert": {"created_at": now}},
+            upsert=True,
+        )
+        asyncio.create_task(post_to_channel(real.stickers, pack_name, title, "custom_emoji"))
+
+        url = pack_url_for(pack_name, "custom_emoji")
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [make_button(f"💎 Open {grid_n}×{grid_n} Mosaic Pack", url=url, style=STYLE_SUCCESS)],
+            [make_button("🏠 Menu", "back_panel", STYLE_PRIMARY)],
+        ])
+        await status.edit_text(
+            f"🎉 <b>{grid_n}×{grid_n} HD EMOJI MOSAIC READY!</b>\n\n"
+            f"📦 Title: <b>{html.escape(title)}</b>\n"
+            f"🧩 Tiles: <b>{len(real.stickers)}</b> ({grid_n} per row)\n"
+            f"🔗 {url}\n\n"
+            f"💡 <i>Add the pack, then send {grid_n} emojis per line to display the giant HD art in any chat!</i>",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=kb,
+        )
+    except Exception as exc:
+        logger.exception("Emoji grid build failed")
+        await status.edit_text(f"❌ Mosaic failed:\n{str(exc)[:500]}")
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        await state.clear()
+
+
+# ====================================================================
+# EXTRA FEATURE 6: CHAT QUOTE STICKER MAKER (/q + MENU)
+# ====================================================================
+async def _make_quote_for_message(target_msg: types.Message, reply_to: types.Message, state: FSMContext):
+    text = (target_msg.text or target_msg.caption or "").strip()
+    if not text:
+        await reply_to.answer("❌ That message has no text to quote.")
+        return
+    cfg = await get_bot_config()
+    if cfg.get("nsfw_guard", True) and not await is_staff(reply_to.from_user.id, reply_to.from_user.username):
+        bad = has_nsfw_keywords(text)
+        if bad:
+            await record_nsfw_strike(reply_to.from_user, f"quote: {bad}")
+            await reply_to.answer("🚫 Blocked: NSFW quote text is not allowed.")
+            return
+
+    sender = target_msg.forward_from or target_msg.from_user
+    author_name = (
+        target_msg.forward_sender_name
+        or (sender.full_name if sender else "Anonymous")
+    )
+    temp_dir = tempfile.mkdtemp(prefix="txt_sticker_")
+    avatar_path = None
+    if sender:
+        try:
+            photos = await bot.get_user_profile_photos(sender.id, limit=1)
+            if photos.total_count > 0 and photos.photos:
+                fid = photos.photos[0][-1].file_id
+                avatar_path = os.path.join(temp_dir, "avatar.jpg")
+                await download_telegram_file(fid, avatar_path)
+        except Exception:
+            avatar_path = None
+
+    out_path = await asyncio.to_thread(render_quote_sticker, author_name, text, temp_dir, avatar_path)
+    await reply_to.answer_sticker(FSInputFile(out_path))
+    await state.update_data(txt_temp_dir=temp_dir, txt_out_path=out_path, txt_target_type="regular")
+    await state.set_state(TextStickerStates.ready_to_save)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [make_button("📦 Save to New Pack", "txt_save_new", STYLE_SUCCESS)],
+        [make_button("➕ Add to My Last Pack", "txt_save_last", STYLE_PRIMARY)],
+        [make_button("🏠 Menu", "back_panel", STYLE_PRIMARY)],
+    ])
+    await reply_to.answer("💬 Quote sticker ready! Save it to a pack?", reply_markup=kb)
+
+
+@dp.callback_query(F.data == "menu_quote_sticker")
+async def menu_quote_sticker(callback: types.CallbackQuery, state: FSMContext):
+    if not await guard_access(callback):
+        return
+    await _cleanup_state_temp(state)
+    await state.set_state(QuoteStates.waiting_for_message)
+    await callback.message.answer(
+        "💬 <b>Chat Quote Sticker Maker</b>\n\n"
+        "Forward any message from a friend (or type a quote) and I'll turn it into a sleek Telegram quote sticker!\n"
+        "💡 <i>You can also reply <code>/q</code> to any message directly.</i>",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.message(QuoteStates.waiting_for_message)
+async def quote_receive_msg(message: types.Message, state: FSMContext):
+    if not await guard_access(message):
+        return
+    await _make_quote_for_message(message, message, state)
+
+
+@dp.message(Command("q", "quote"))
+async def cmd_quote(message: types.Message, state: FSMContext):
+    if not await guard_access(message):
+        return
+    target = message.reply_to_message or message
+    if target == message:
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) < 2:
+            await message.answer("Reply to any message with <code>/q</code>, or send <code>/q your text</code>.", parse_mode="HTML")
+            return
+        # Temporarily clone text cleanly
+        temp_dir = tempfile.mkdtemp(prefix="txt_sticker_")
+        out_path = await asyncio.to_thread(render_quote_sticker, message.from_user.full_name, parts[1], temp_dir, None)
+        await message.answer_sticker(FSInputFile(out_path))
+        await state.update_data(txt_temp_dir=temp_dir, txt_out_path=out_path, txt_target_type="regular")
+        await state.set_state(TextStickerStates.ready_to_save)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [make_button("📦 Save to New Pack", "txt_save_new", STYLE_SUCCESS)],
+            [make_button("➕ Add to My Last Pack", "txt_save_last", STYLE_PRIMARY)],
+        ])
+        await message.answer("💬 Quote sticker ready!", reply_markup=kb)
+        return
+    await _make_quote_for_message(target, message, state)
+
+
+# ====================================================================
+# EXTRA FEATURE 7: VIRAL REFERRAL LINK & TOP CREATORS LEADERBOARD
+# ====================================================================
+async def _send_referral_dashboard(target: types.Message | types.CallbackQuery):
+    u = target.from_user
+    send_fn = target.message.answer if isinstance(target, types.CallbackQuery) else target.answer
+    bot_info = await tg_call(bot.get_me)
+    doc = await users_col.find_one({"user_id": u.id}) or {}
+    my_refs = int(doc.get("referrals", 0))
+    my_packs = await packs_col.count_documents({"user_id": u.id})
+    ref_link = f"https://t.me/{bot_info.username}?start=ref_{u.id}"
+    share_msg = quote_plus("Make HD Telegram Stickers, Custom Emojis, AI Cutouts, 3x3 Emoji Grids & Quote Stickers for FREE! 👇")
+    share_url = f"https://t.me/share/url?url={quote_plus(ref_link)}&text={share_msg}"
+
+    # Top creators leaderboard
+    pipeline = [
+        {"$group": {"_id": "$user_id", "packs": {"$sum": 1}}},
+        {"$sort": {"packs": -1}},
+        {"$limit": 5},
+    ]
+    top_rows = await packs_col.aggregate(pipeline).to_list(length=5)
+    lb_lines = []
+    medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
+    for i, row in enumerate(top_rows):
+        uinfo = await users_col.find_one({"user_id": row["_id"]}, {"username": 1, "full_name": 1}) or {}
+        label = f"@{uinfo['username']}" if uinfo.get("username") else (uinfo.get("full_name") or f"User {row['_id']}")
+        lb_lines.append(f"{medals[i]} <b>{html.escape(label)}</b> — {row['packs']} packs")
+    lb_text = "\n".join(lb_lines) if lb_lines else "• Be the first on the leaderboard!"
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [make_button("📤 Share Bot with Friends", url=share_url, style=STYLE_SUCCESS)],
+        [make_button("📢 Join Channel", url=FORCE_JOIN_LINK, style=STYLE_PRIMARY)],
+        [make_button("🏠 Menu", "back_panel", STYLE_PRIMARY)],
+    ])
+    await send_fn(
+        "🎁 <b>Invite Friends &amp; Top Creators</b>\n\n"
+        f"📦 Your packs created: <b>{my_packs}</b>\n"
+        f"👥 Friends invited: <b>{my_refs}</b>\n\n"
+        f"🔗 <b>Your Invite Link:</b>\n<code>{ref_link}</code>\n\n"
+        f"🏆 <b>Top Pack Creators:</b>\n{lb_text}",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data == "menu_referrals")
+async def cb_menu_referrals(callback: types.CallbackQuery):
+    if not await guard_access(callback):
+        return
+    await _send_referral_dashboard(callback)
+    await callback.answer()
+
+
+@dp.message(Command("top", "invite"))
+async def cmd_top(message: types.Message):
+    if not await guard_access(message):
+        return
+    await _send_referral_dashboard(message)
+
+
+
+# ====================================================================
+# AUTOPILOT PINTEREST + REDDIT + GIF AUTO-STICKER ENGINE (24/7)
+# ====================================================================
+# Each theme: (Pack Base Title, Source Mode: "pinterest"|"reddit"|"gif", Query/Subreddit, Emoji)
+AUTOPILOT_THEMES = [
+    ("Cute Baby Reactions", "pinterest", "cute baby reaction meme hindi", "👶"),
+    ("Desi Hindi Memes", "pinterest", "funny hindi reaction meme sticker", "😂"),
+    ("Mahabharat Memes", "pinterest", "mahabharat ramayan funny hindi meme", "🙏"),
+    ("Cute Couple Aesthetic", "pinterest", "cute couple aesthetic romantic", "💖"),
+    ("Shinchan & Cozy Anime", "pinterest", "shinchan cute aesthetic wallpaper", "✨"),
+    ("Cute Korean Babies", "pinterest", "cute korean baby aesthetic", "🍼"),
+    ("Cute Cats & Kittens", "gif", "cute cat", "🐱"),
+    ("Desi Meme Templates", "reddit", "DesiMemeTemplates", "🤣"),
+    ("Wholesome Cute Vibes", "reddit", "wholesomememes", "🥹"),
+    ("Cute Puppies & Pets", "gif", "cute puppy", "🐶"),
+    ("Anime Hugs & Smiles", "gif", "anime hug", "🤗"),
+    ("Aesthetic Quotes", "pinterest", "aesthetic life quote wallpaper", "🌸"),
+]
+
+_AUTOPILOT_RUNNING = False
+
+
+async def fetch_pinterest_images(query: str, limit: int = 25) -> list[dict]:
+    """Fetch public high-res Pinterest images (i.pinimg.com) with zero API key."""
+    results: list[dict] = []
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    url = f"https://www.pinterest.com/search/pins/?q={quote_plus(query)}"
+    timeout = aiohttp.ClientTimeout(total=15)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return []
+                page_html = await resp.text()
+                # Match 736x or 564x or originals pinimg URLs
+                found = re.findall(
+                    r'https://i\.pinimg\.com/(?:736x|564x|originals)/[a-zA-Z0-9/_-]+\.(?:jpg|jpeg|png|webp)',
+                    page_html,
+                )
+                seen = set()
+                for img_url in found:
+                    # Prefer 736x crisp quality
+                    if img_url in seen:
+                        continue
+                    seen.add(img_url)
+                    results.append({
+                        "url": img_url,
+                        "title": query,
+                        "kind": "static",
+                    })
+                    if len(results) >= limit:
+                        break
+    except Exception as exc:
+        logger.warning("Pinterest fetch failed for %r: %s", query, exc)
+    return results
+
+
+async def fetch_reddit_sfw_images(subreddit: str, limit: int = 25) -> list[dict]:
+    """Fetch safe (over_18=False) meme/cute images from a public Reddit JSON feed."""
+    results: list[dict] = []
+    headers = {"User-Agent": "EliteStickerCreatorBot/2.0 (Telegram SFW Bot)"}
+    url = f"https://www.reddit.com/r/{subreddit}/hot.json?limit={limit + 10}"
+    timeout = aiohttp.ClientTimeout(total=15)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return []
+                data = await resp.json()
+                for child in (data.get("data") or {}).get("children", []):
+                    post = child.get("data") or {}
+                    if post.get("over_18") or post.get("stickied"):
+                        continue
+                    img_url = post.get("url_overridden_by_dest") or post.get("url") or ""
+                    if not re.search(r"\.(?:jpg|jpeg|png|webp)$", img_url, re.IGNORECASE):
+                        continue
+                    results.append({
+                        "url": img_url,
+                        "title": post.get("title") or subreddit,
+                        "kind": "static",
+                    })
+                    if len(results) >= limit:
+                        break
+    except Exception as exc:
+        logger.warning("Reddit fetch failed for r/%s: %s", subreddit, exc)
+    return results
+
+
+async def autopilot_keyboard():
+    cfg = await get_bot_config()
+    on = cfg.get("autopilot_enabled", True)
+    hrs = int(cfg.get("autopilot_hours", 6))
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [make_button(f"🤖 Autopilot: {'ON ✅' if on else 'OFF ❌'}", "ap_toggle", STYLE_SUCCESS if on else STYLE_DANGER)],
+        [make_button(f"⏱ Interval: Every {hrs}h (Tap to Change)", "ap_interval", STYLE_PRIMARY)],
+        [make_button("⚡ Run 1 Pack Now", "ap_run_now", STYLE_SUCCESS)],
+        [make_button("⬅️ Back to Settings", "admin_settings_menu", STYLE_PRIMARY)],
+    ])
+
+
+async def _send_autopilot_menu(message: types.Message):
+    cfg = await get_bot_config()
+    meta = await settings_col.find_one({"_id": "autopilot_meta"}) or {}
+    packs_made = int(meta.get("packs_created", 0))
+    last_title = meta.get("last_title", "None yet")
+    theme_idx = int(meta.get("theme_idx", 0)) % len(AUTOPILOT_THEMES)
+    next_theme, next_src, _, _ = AUTOPILOT_THEMES[theme_idx]
+    seen_cnt = await autopilot_seen_col.count_documents({})
+    await message.answer(
+        "🤖 <b>Autopilot Pinterest + Meme + Cute Pack Engine</b>\n\n"
+        f"• Status: <b>{'Running ✅' if cfg.get('autopilot_enabled', True) else 'Paused ❌'}</b>\n"
+        f"• Schedule: Every <b>{cfg.get('autopilot_hours', 6)} hour(s)</b>\n"
+        f"• Pack size: <b>{cfg.get('autopilot_pack_size', 12)} stickers/pack</b>\n"
+        f"• Sources: <b>Pinterest + Reddit SFW + Tenor/Giphy</b>\n"
+        f"• Safety: <b>NSFW + Abuse + Harm Filter ON 🛡</b>\n"
+        f"• Watermark: <b>Universal ({html.escape(cfg.get('watermark_text', BRAND_TAG))})</b>\n"
+        f"• Auto-packs created: <b>{packs_made}</b>\n"
+        f"• Unique items indexed: <b>{seen_cnt}</b>\n"
+        f"• Last pack: <i>{html.escape(last_title)}</i>\n"
+        f"• Next theme: <b>{html.escape(next_theme)}</b> ({next_src})",
+        parse_mode="HTML",
+        reply_markup=await autopilot_keyboard(),
+    )
+
+
+async def run_autopilot_once(manual_trigger: bool = False) -> tuple[bool, str]:
+    """Fetch fresh Pinterest/Reddit/GIF items matching your cute, desi meme & aesthetic themes,
+    verify safety (zero NSFW/abuse/harm), stamp universal watermark, build pack, and post cleanly."""
+    global _AUTOPILOT_RUNNING
+    if _AUTOPILOT_RUNNING:
+        return False, "Autopilot is already building a pack right now."
+    _AUTOPILOT_RUNNING = True
+    temp_dir = tempfile.mkdtemp(prefix="elite_creator_")
+    try:
+        cfg = await get_bot_config()
+        target_count = max(5, min(20, int(cfg.get("autopilot_pack_size", 12))))
+        meta = await settings_col.find_one({"_id": "autopilot_meta"}) or {}
+        theme_idx = int(meta.get("theme_idx", 0)) % len(AUTOPILOT_THEMES)
+        theme_name, mode, query, emoji_char = AUTOPILOT_THEMES[theme_idx]
+        pack_num = int(meta.get("packs_created", 0)) + 1
+
+        candidates: list[dict] = []
+        if mode == "pinterest":
+            candidates = await fetch_pinterest_images(query, limit=30)
+            if not candidates:
+                # Fallback to GIF search if Pinterest rate-limits temporarily
+                gifs = await search_gifs_api(query, limit=25)
+                candidates = [{"url": g["media_url"], "title": g["title"], "kind": "video"} for g in gifs]
+        elif mode == "reddit":
+            candidates = await fetch_reddit_sfw_images(query, limit=30)
+        else:
+            gifs = await search_gifs_api(query, limit=30)
+            candidates = [{"url": g["media_url"], "title": g["title"], "kind": "video"} for g in gifs]
+
+        if not candidates:
+            return False, f"No media returned for theme '{theme_name}' ({mode})."
+
+        wm_text = cfg.get("watermark_text", WATERMARK_TEXT) if cfg.get("watermark_enabled", True) else None
+        wm_style = cfg.get("watermark_style", WATERMARK_STYLE)
+
+        prepared_stickers: list[InputSticker] = []
+        used_urls: list[str] = []
+
+        for item in candidates:
+            if len(prepared_stickers) >= target_count:
+                break
+            murl = item.get("url")
+            if not murl:
+                continue
+            if has_nsfw_keywords(f"{item.get('title', '')} {murl}"):
+                continue
+            if await autopilot_seen_col.find_one({"url": murl}):
+                continue
+
+            kind = item.get("kind", "static")
+            if kind == "video":
+                ext = ".mp4" if ".mp4" in murl.lower() else ".gif"
+            else:
+                ext = ".png" if ".png" in murl.lower() else ".jpg"
+            local_p = os.path.join(temp_dir, f"ap_{len(prepared_stickers)}_{time.time_ns()}{ext}")
+            try:
+                await _download_url_to_file(murl, local_p)
+                if cfg.get("nsfw_guard", True):
+                    flagged, reason = await is_media_nsfw(local_p, temp_dir)
+                    if flagged:
+                        logger.info("Autopilot skipped unsafe media (%s)", reason)
+                        await autopilot_seen_col.update_one(
+                            {"url": murl}, {"$set": {"url": murl, "blocked": True, "ts": int(time.time())}}, upsert=True
+                        )
+                        continue
+                if kind == "video":
+                    out_p = await convert_video(local_p, temp_dir, custom_emoji=False, wm_text=wm_text, wm_style=wm_style)
+                    fmt = StickerFormat.VIDEO
+                else:
+                    # Clean rounded sticker crop + universal watermark for Pinterest/Reddit photos
+                    rounded_p = await asyncio.to_thread(apply_photo_effect, local_p, temp_dir, "rounded", False)
+                    out_p = await asyncio.to_thread(convert_image, rounded_p, temp_dir, False, wm_text, wm_style)
+                    fmt = StickerFormat.STATIC
+
+                uploaded = await tg_call(lambda p=out_p, f=fmt: bot.upload_sticker_file(
+                    user_id=OWNER_ID, sticker=FSInputFile(p), sticker_format=f
+                ))
+                prepared_stickers.append(
+                    InputSticker(sticker=uploaded.file_id, format=fmt, emoji_list=[emoji_char])
+                )
+                used_urls.append(murl)
+            except Exception as exc:
+                logger.warning("Autopilot item skipped: %s", exc)
+                continue
+
+        if len(prepared_stickers) < 3:
+            return False, f"Only {len(prepared_stickers)} safe fresh items found for '{theme_name}'."
+
+        bot_info = await tg_call(bot.get_me)
+        base_title = f"{theme_name} #{pack_num}"
+        full_title = brand_title(base_title)
+        pack_name = None
+        for _ in range(5):
+            cand = make_short_name(base_title, bot_info.username)
+            try:
+                await tg_call(lambda n=cand: bot.create_new_sticker_set(
+                    user_id=OWNER_ID,
+                    name=n,
+                    title=full_title,
+                    stickers=prepared_stickers,
+                    sticker_type="regular",
+                ))
+                pack_name = cand
+                break
+            except TelegramBadRequest as exc:
+                if "SHORT_NAME_OCCUPIED" in str(exc).upper():
+                    continue
+                raise
+        if not pack_name:
+            return False, "Could not allocate a free pack name."
+
+        now = int(time.time())
+        for u in used_urls:
+            await autopilot_seen_col.update_one({"url": u}, {"$set": {"url": u, "pack": pack_name, "ts": now}}, upsert=True)
+
+        real = await tg_call(lambda: bot.get_sticker_set(name=pack_name))
+        await packs_col.update_one(
+            {"name": pack_name},
+            {"$set": {"name": pack_name, "title": full_title, "user_id": OWNER_ID, "sticker_type": "regular", "count": len(real.stickers), "autopilot": True, "updated_at": now}, "$setOnInsert": {"created_at": now}},
+            upsert=True,
+        )
+        await settings_col.update_one(
+            {"_id": "autopilot_meta"},
+            {"$set": {"theme_idx": (theme_idx + 1) % len(AUTOPILOT_THEMES), "packs_created": pack_num, "last_title": full_title, "last_run": now}},
+            upsert=True,
+        )
+
+        if real.stickers:
+            asyncio.create_task(add_to_collection(random.choice(real.stickers), "regular"))
+            asyncio.create_task(post_to_channel(real.stickers, pack_name, full_title, "regular"))
+
+        url = pack_url_for(pack_name, "regular")
+        if not manual_trigger:
+            try:
+                await bot.send_message(
+                    OWNER_ID,
+                    f"🤖 <b>Autopilot Created a Pack!</b>\n\n"
+                    f"📦 <b>{html.escape(full_title)}</b> ({mode})\n"
+                    f"📊 Stickers: <b>{len(real.stickers)}</b> (Watermarked &amp; Safety-Verified)\n"
+                    f"🔗 {url}",
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                pass
+        return True, f"🎉 Created <b>{html.escape(full_title)}</b> ({len(real.stickers)} stickers from {mode})!\n🔗 {url}"
+    except Exception as exc:
+        logger.exception("Autopilot run failed")
+        return False, f"Autopilot error: {str(exc)[:300]}"
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        _AUTOPILOT_RUNNING = False
+
+
+@dp.callback_query(F.data.startswith("ap_"))
+async def autopilot_callbacks(callback: types.CallbackQuery):
+    if callback.from_user.id != OWNER_ID:
+        await callback.answer("Owner access required.", show_alert=True)
+        return
+    cfg = await get_bot_config()
+    action = callback.data.removeprefix("ap_")
+    if action == "toggle":
+        await update_bot_config(autopilot_enabled=not cfg.get("autopilot_enabled", True))
+        try:
+            await callback.message.edit_reply_markup(reply_markup=await autopilot_keyboard())
+        except TelegramBadRequest:
+            pass
+        await callback.answer("✅ Autopilot updated!")
+    elif action == "interval":
+        options = [3, 6, 12, 24]
+        cur = int(cfg.get("autopilot_hours", 6))
+        nxt = options[(options.index(cur) + 1) % len(options)] if cur in options else 6
+        await update_bot_config(autopilot_hours=nxt)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=await autopilot_keyboard())
+        except TelegramBadRequest:
+            pass
+        await callback.answer(f"⏱ Interval set to every {nxt} hours!")
+    elif action == "run_now":
+        await callback.answer("🚀 Starting Autopilot pack...")
+        wait_m = await callback.message.answer("🤖 Autopilot is fetching from Pinterest/Reddit/GIFs, safety-scanning, watermarking & building your pack...")
+        ok, msg = await run_autopilot_once(manual_trigger=True)
+        await wait_m.edit_text(msg, parse_mode="HTML", disable_web_page_preview=True)
+
+
+async def autopilot_background_loop():
+    """Periodically creates fresh Pinterest/meme/cute watermarked sticker packs in the background."""
+    await asyncio.sleep(60)
+    while True:
+        try:
+            cfg = await get_bot_config()
+            if cfg.get("autopilot_enabled", True):
+                hours = max(1, int(cfg.get("autopilot_hours", 6)))
+                meta = await settings_col.find_one({"_id": "autopilot_meta"}) or {}
+                last_run = int(meta.get("last_run", 0))
+                if time.time() - last_run >= hours * 3600:
+                    ok, msg = await run_autopilot_once(manual_trigger=False)
+                    logger.info("Autopilot cycle finished (ok=%s): %s", ok, msg)
+        except Exception:
+            logger.exception("Autopilot loop error")
+        await asyncio.sleep(300)
+
 # ====================================================================
 # UTILITY COMMANDS (/channeltest, /collection)
 # ====================================================================
@@ -4113,13 +5280,17 @@ async def main():
 
     if _NudeDetector is not None:
         asyncio.create_task(asyncio.to_thread(_get_nude_detector))
+    if _rembg_new_session is not None:
+        asyncio.create_task(asyncio.to_thread(_get_rembg_session))
     else:
         logger.warning("nudenet not installed — visual NSFW scanning disabled (keyword filter active). Run: pip install nudenet")
     cleaner_task = asyncio.create_task(periodic_temp_cleaner())
+    autopilot_task = asyncio.create_task(autopilot_background_loop())
     try:
         await dp.start_polling(bot)
     finally:
         cleaner_task.cancel()
+        autopilot_task.cancel()
         await bot.session.close()
         mongo_client.close()
 
