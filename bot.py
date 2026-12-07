@@ -991,7 +991,7 @@ async def convert_video(
 
     async def encode_tier(fps: int, crf: int, bitrate: str, maxrate: str, deadline: str, cpu_used: int):
         if wm_png_path:
-            fc = f"[0:v]{build_vf(fps)}[base];[base][1:v]overlay=0:0:format=auto,format=yuva420p[v]"
+            fc = f"[0:v]{build_vf(fps)}[base];[base][1:v]overlay=0:0:eof_action=repeat:format=auto,format=yuva420p[v]"
             cmd = [
                 ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
                 *seek_args,
@@ -1024,6 +1024,8 @@ async def convert_video(
             "-row-mt", "1",
             "-threads", "2",
             "-auto-alt-ref", "0",
+            "-map_metadata", "-1",
+            "-map_chapters", "-1",
             "-metadata:s:v:0", "alpha_mode=1",
             "-f", "webm", output_path,
         ])
@@ -1047,7 +1049,12 @@ async def convert_video(
             try:
                 await encode_tier(fps, crf, bitrate, maxrate, deadline, cpu_used)
                 if os.path.isfile(output_path) and 0 < os.path.getsize(output_path) <= MAX_VIDEO_STICKER_BYTES:
-                    return output_path
+                    with open(output_path, "rb") as _vf:
+                        hdr = _vf.read(4)
+                    if hdr == b"\x1a\x45\xdf\xa3":
+                        out_dur = await probe_duration(output_path)
+                        if out_dur <= 3.0:
+                            return output_path
             except Exception as exc:
                 last_err = exc
                 logger.warning("Video encode tier (fps=%s crf=%s) failed: %s", fps, crf, exc)
@@ -5629,6 +5636,7 @@ async def run_autopilot_once(
         rest_batch = prepared_stickers[CREATE_BATCH_SIZE:]
 
         pack_name = None
+        batch_ok = False
         for _ in range(5):
             cand = make_short_name(base_title, bot_info.username)
             try:
@@ -5640,13 +5648,47 @@ async def run_autopilot_once(
                     sticker_type="regular",
                 ))
                 pack_name = cand
+                batch_ok = True
                 break
             except TelegramBadRequest as exc:
                 if "SHORT_NAME_OCCUPIED" in str(exc).upper():
                     continue
-                raise
+                logger.warning("Autopilot batch create rejected (%s), falling back to item-by-item", exc)
+                break
+            except Exception as exc:
+                logger.warning("Autopilot batch create error (%s), falling back to item-by-item", exc)
+                break
+
+        if not batch_ok:
+            # Item-by-item fallback so 1 bad video/image never aborts the entire pack!
+            for idx_fb, inp_fb in enumerate(first_batch):
+                try:
+                    if pack_name is None:
+                        for _ in range(5):
+                            cand = make_short_name(base_title, bot_info.username)
+                            try:
+                                await tg_call(lambda n=cand, s=inp_fb: bot.create_new_sticker_set(
+                                    user_id=OWNER_ID,
+                                    name=n,
+                                    title=full_title,
+                                    stickers=[s],
+                                    sticker_type="regular",
+                                ))
+                                pack_name = cand
+                                break
+                            except TelegramBadRequest as e2:
+                                if "SHORT_NAME_OCCUPIED" in str(e2).upper():
+                                    continue
+                                raise
+                    else:
+                        await tg_call(lambda s=inp_fb: bot.add_sticker_to_set(
+                            user_id=OWNER_ID, name=pack_name, sticker=s
+                        ))
+                except Exception as exc_fb:
+                    logger.warning("Autopilot skipped bad sticker #%d: %s", idx_fb + 1, exc_fb)
+
         if not pack_name:
-            return False, "Could not allocate a free pack name."
+            return False, "Telegram rejected all prepared items in this batch. Try again."
 
         added_tg = len(first_batch)
         if rest_batch:
