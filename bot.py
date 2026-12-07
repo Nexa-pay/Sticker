@@ -91,6 +91,7 @@ WATERMARK_STYLE = os.getenv("WATERMARK_STYLE", "top_left").strip() or "top_left"
 # GIF / Meme Search API keys (Tenor v1 public demo key works out of the box; set your own for higher quota)
 TENOR_API_KEY = os.getenv("TENOR_API_KEY", "").strip()
 GIPHY_API_KEY = os.getenv("GIPHY_API_KEY", "").strip()
+PINTEREST_COOKIES_PATH = os.getenv("PINTEREST_COOKIES_PATH", "pinterest_cookies.json").strip() or "pinterest_cookies.json"
 
 # NSFW Shield defaults (local AI via NudeNet + keyword filter + auto-ban on 3 strikes)
 NSFW_GUARD_ENABLED = os.getenv("NSFW_GUARD_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
@@ -107,6 +108,16 @@ try:
 except ImportError:
     _rembg_new_session = None
     _rembg_remove = None
+
+try:
+    from pinterest_dl import PinterestDL as _PinterestDL
+except ImportError:
+    _PinterestDL = None
+
+try:
+    from ddgs import DDGS as _DDGS
+except ImportError:
+    _DDGS = None
 
 # Optional Telegram custom emoji IDs for button icons (preserved intact)
 BUTTON_STYLES_ENABLED = True
@@ -1517,6 +1528,7 @@ class AdminStates(StatesGroup):
     waiting_for_fsub_channel = State()
     waiting_for_wm_text = State()
     waiting_for_ap_theme = State()
+    waiting_for_pin_cookies = State()
     waiting_for_broadcast = State()
 
 
@@ -3021,9 +3033,51 @@ async def process_first_source(message: types.Message, state: FSMContext):
             if not set_name:
                 raise ValueError("This sticker does not belong to a sticker set.")
         elif message.text or message.caption:
-            link = re.search(r"t\.me/(?:addstickers|addemoji)/([A-Za-z0-9_]+)", message.text or message.caption)
+            txt_in = message.text or message.caption or ""
+            link = re.search(r"t\.me/(?:addstickers|addemoji)/([A-Za-z0-9_]+)", txt_in)
             if link:
                 set_name = link.group(1)
+            else:
+                pin_m = re.search(r"https?://(?:[a-z0-9-]+\.)?(?:pinterest\.[a-z.]+|pin\.it)/\S+", txt_in, re.IGNORECASE)
+                if pin_m:
+                    pin_url = pin_m.group(0).strip()
+                    await status.edit_text("📌 Scraping Pinterest board / pin (images & videos)...")
+                    pin_items = await asyncio.to_thread(_pinterest_dl_scrape_url_sync, pin_url, 50)
+                    if not pin_items:
+                        raise ValueError(
+                            "Could not fetch items from that Pinterest link. "
+                            "Upload Pinterest cookies in Owner Panel → Autopilot → 🍪 Pinterest Cookies and try again."
+                        )
+                    downloaded = []
+                    dl_sem = asyncio.Semaphore(6)
+
+                    async def _dl_pin(i: int, pitem: dict):
+                        ext = ".mp4" if pitem["kind"] == "video" else ".jpg"
+                        dest = os.path.join(temp_dir, f"pin_{i}_{time.time_ns()}{ext}")
+                        async with dl_sem:
+                            try:
+                                await _download_url_to_file(pitem["url"], dest)
+                                if os.path.getsize(dest) > 2048:
+                                    downloaded.append({"path": dest})
+                            except Exception:
+                                pass
+
+                    await asyncio.gather(*(_dl_pin(i, it) for i, it in enumerate(pin_items)))
+                    if not downloaded:
+                        raise ValueError("Pinterest items could not be downloaded.")
+                    await state.update_data(
+                        original_stickers=downloaded,
+                        source_type="files",
+                        sticker_format="mixed",
+                        temp_dir=temp_dir,
+                    )
+                    await status.edit_text(
+                        f"📌 <b>PINTEREST READY</b>\n\n📊 Items downloaded: <b>{len(downloaded)}</b>\n\nChoose destination pack type:",
+                        parse_mode="HTML",
+                        reply_markup=pack_type_keyboard(),
+                    )
+                    await state.set_state(CloneStates.waiting_for_pack_type)
+                    return
 
         if set_name:
             try:
@@ -4995,31 +5049,165 @@ async def fetch_ddg_safe_images(query: str, limit: int = 50) -> list[dict]:
     return results
 
 
+def _load_pinterest_cookies() -> list[dict]:
+    """Load Pinterest cookies from pinterest_cookies.json (supports Cookie-Editor JSON or Netscape cookies.txt)."""
+    if not os.path.isfile(PINTEREST_COOKIES_PATH):
+        return []
+    try:
+        with open(PINTEREST_COOKIES_PATH, "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read().strip()
+        if not raw:
+            return []
+        if raw.startswith("[") or raw.startswith("{"):
+            data = json.loads(raw)
+            if isinstance(data, dict) and "cookies" in data:
+                data = data["cookies"]
+            if isinstance(data, list):
+                return [c for c in data if isinstance(c, dict) and c.get("name") and c.get("value")]
+            return []
+        # Parse Netscape cookies.txt
+        cookies = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                cookies.append({
+                    "domain": parts[0],
+                    "path": parts[2],
+                    "secure": parts[3].upper() == "TRUE",
+                    "name": parts[5],
+                    "value": parts[6],
+                })
+        return cookies
+    except Exception as exc:
+        logger.warning("Failed to parse %s: %s", PINTEREST_COOKIES_PATH, exc)
+        return []
+
+
+def _make_pinterest_client():
+    """Build a pinterest-dl API client authenticated with pinterest_cookies.json if present."""
+    if _PinterestDL is None:
+        return None
+    client = _PinterestDL.with_api()
+    cookies = _load_pinterest_cookies()
+    if cookies:
+        if hasattr(client, "with_cookies"):
+            client = client.with_cookies(cookies)
+        elif hasattr(client, "with_cookies_path"):
+            client = client.with_cookies_path(PINTEREST_COOKIES_PATH)
+    return client
+
+
+def _extract_pdl_items(items, fallback_title: str) -> list[dict]:
+    out: list[dict] = []
+    for it in items or []:
+        u = None
+        kind = "static"
+        # Check for video stream first if available
+        ms = getattr(it, "media_stream", None)
+        if ms and getattr(ms, "video", None):
+            vobj = ms.video
+            vurl = getattr(vobj, "url", None) if not isinstance(vobj, str) else vobj
+            if vurl and ".mp4" in str(vurl).lower():
+                u = str(vurl)
+                kind = "video"
+        if not u:
+            u = getattr(it, "src", None) or (it.get("src") if isinstance(it, dict) else None)
+        if not u or _is_junk_image_url(str(u)):
+            continue
+        title = getattr(it, "alt", None) or (it.get("alt") if isinstance(it, dict) else None) or fallback_title
+        out.append({"url": str(u), "title": str(title), "kind": kind})
+    return out
+
+
+def _pinterest_dl_search_sync(query: str, limit: int = 60) -> list[dict]:
+    """Fetch genuine Pinterest pins (images & videos) via pinterest-dl API (with cookies if uploaded)."""
+    client = _make_pinterest_client()
+    if client is None:
+        return []
+    try:
+        items = client.search(query=query, num=limit)
+        out = _extract_pdl_items(items, query)
+        logger.info("pinterest-dl search %r -> %d items (cookies=%s)", query, len(out), bool(_load_pinterest_cookies()))
+        return out
+    except Exception as exc:
+        logger.warning("pinterest-dl search failed for %r: %s", query, exc)
+        return []
+
+
+def _pinterest_dl_scrape_url_sync(url: str, limit: int = 50) -> list[dict]:
+    """Scrape a Pinterest board or pin URL (including related pins) via pinterest-dl."""
+    client = _make_pinterest_client()
+    if client is None:
+        return []
+    try:
+        items = client.scrape(url=url, num=limit)
+        out = _extract_pdl_items(items, "Pinterest")
+        logger.info("pinterest-dl scrape %s -> %d items", url[:60], len(out))
+        return out
+    except Exception as exc:
+        logger.warning("pinterest-dl scrape failed for %s: %s", url[:60], exc)
+        return []
+
+
+def _ddgs_images_sync(query: str, limit: int = 60) -> list[dict]:
+    """Fetch SFW images via ddgs (Bing + DuckDuckGo with VPS-friendly TLS)."""
+    if _DDGS is None:
+        return []
+    out: list[dict] = []
+    try:
+        rows = _DDGS().images(query, safesearch="on", max_results=limit)
+        for r in rows or []:
+            u = r.get("image")
+            if not u or _is_junk_image_url(u):
+                continue
+            out.append({"url": u, "title": r.get("title") or query, "kind": "static"})
+    except Exception as exc:
+        logger.warning("ddgs image search failed for %r: %s", query, exc)
+    return out
+
+
 async def fetch_pinterest_images(query: str, limit: int = 65) -> list[dict]:
-    """High-yield Pinterest-style SFW image fetcher (Bing Pinterest SafeSearch + DDG SafeSearch)."""
+    """3-tier high-yield Pinterest & SFW image fetcher:
+    1) pinterest-dl API (pure Pinterest pins, zero blog junk)
+    2) ddgs (Bing + DuckDuckGo SafeSearch, works from datacenter VPS IPs)
+    3) Direct Bing Async SafeSearch fallback
+    """
     combined: list[dict] = []
     seen: set[str] = set()
-    for batch in (
-        await fetch_bing_safe_images(query, limit=limit, prefer_pinterest=True),
-        await fetch_ddg_safe_images(f"{query} pinterest", limit=40),
-    ):
+
+    def _extend(batch: list[dict]):
         for item in batch:
-            u = item["url"]
-            if u not in seen:
+            u = item.get("url")
+            if u and u not in seen and not _is_junk_image_url(u):
                 seen.add(u)
                 combined.append(item)
                 if len(combined) >= limit:
-                    return combined
-    # Extra broad Bing pass without "pinterest" suffix if still under 40
+                    return True
+        return False
+
+    # Tier 1: Real Pinterest API via pinterest-dl
+    if _PinterestDL is not None:
+        if _extend(await asyncio.to_thread(_pinterest_dl_search_sync, query, limit)):
+            return combined
+
+    # Tier 2: ddgs SafeSearch (preferring Pinterest pins first, then broad query)
+    if _DDGS is not None and len(combined) < limit:
+        _extend(await asyncio.to_thread(_ddgs_images_sync, f"{query} pinterest", limit))
+        if len(combined) < 40:
+            _extend(await asyncio.to_thread(_ddgs_images_sync, query, limit))
+
+    # Tier 3: Direct Bing Async fallback (site:pinterest.com -> broad query)
     if len(combined) < 40:
-        for item in await fetch_bing_safe_images(query, limit=45, prefer_pinterest=False):
-            u = item["url"]
-            if u not in seen:
-                seen.add(u)
-                combined.append(item)
-                if len(combined) >= limit:
-                    break
-    return combined
+        _extend(await fetch_bing_safe_images(query, limit=limit, prefer_pinterest=True))
+    if len(combined) < 40:
+        _extend(await fetch_bing_safe_images(query, limit=limit, prefer_pinterest=False))
+
+    # Sort pure Pinterest pins (pinimg.com) to the top so packs look clean & aesthetic!
+    combined.sort(key=lambda x: 0 if "pinimg.com" in x["url"].lower() else 1)
+    return combined[:limit]
 
 
 async def fetch_reddit_sfw_images(subreddit: str, limit: int = 60) -> list[dict]:
@@ -5069,6 +5257,7 @@ async def autopilot_keyboard():
             make_button("🗂 Pick Category", "ap_pick_cat", STYLE_PRIMARY),
             make_button("➕ Add Category", "ap_add_cat", STYLE_PRIMARY),
         ],
+        [make_button(f"🍪 Pinterest Cookies: {'Loaded ✅' if _load_pinterest_cookies() else 'Not Set ❌'}", "ap_cookies", STYLE_SUCCESS if _load_pinterest_cookies() else STYLE_DANGER)],
         [make_button("⬅️ Back to Settings", "admin_settings_menu", STYLE_PRIMARY)],
     ])
 
@@ -5374,6 +5563,18 @@ async def autopilot_callbacks(callback: types.CallbackQuery, state: FSMContext):
         wait_m = await callback.message.answer(f"🤖 Building <b>{html.escape(tname)}</b> pack (safety-scanned + watermarked)...", parse_mode="HTML")
         ok, msg = await run_autopilot_once(manual_trigger=True, forced_index=cat_idx)
         await wait_m.edit_text(msg, parse_mode="HTML", disable_web_page_preview=True)
+    elif action == "cookies":
+        await state.set_state(AdminStates.waiting_for_pin_cookies)
+        await callback.message.answer(
+            "🍪 <b>Upload Pinterest Cookies (No API Needed!)</b>\n\n"
+            "1. Open <b>pinterest.com</b> logged into your account (Chrome / Kiwi / Mises browser)\n"
+            "2. Export cookies using <b>Cookie-Editor</b> (Export → JSON) or <b>Get cookies.txt</b>\n"
+            "3. Send that <code>cookies.json</code> / <code>cookies.txt</code> file right here!\n\n"
+            "Once uploaded, Autopilot &amp; Pinterest URL cloning will pull 100% genuine Pinterest images &amp; videos directly.",
+            parse_mode="HTML",
+            reply_markup=cancel_keyboard(),
+        )
+        await callback.answer()
     elif action == "add_cat":
         await state.set_state(AdminStates.waiting_for_ap_theme)
         await callback.message.answer(
@@ -5413,6 +5614,35 @@ async def handle_add_ap_theme(message: types.Message, state: FSMContext):
         parse_mode="HTML",
         reply_markup=await autopilot_keyboard(),
     )
+
+
+@dp.message(AdminStates.waiting_for_pin_cookies)
+async def handle_upload_pin_cookies(message: types.Message, state: FSMContext):
+    if message.from_user.id != OWNER_ID:
+        await state.clear()
+        return
+    try:
+        if message.document:
+            await download_telegram_file(message.document.file_id, PINTEREST_COOKIES_PATH)
+        elif message.text:
+            with open(PINTEREST_COOKIES_PATH, "w", encoding="utf-8") as f:
+                f.write(message.text.strip())
+        else:
+            await message.answer("❌ Send a cookies.json / cookies.txt file or paste the JSON text.")
+            return
+        parsed = _load_pinterest_cookies()
+        if not parsed:
+            await message.answer("❌ Could not find valid cookies in that file. Export as JSON from Cookie-Editor and try again.")
+            return
+        await state.clear()
+        await message.answer(
+            f"✅ <b>Saved {len(parsed)} Pinterest cookies!</b>\n"
+            "Autopilot and Pinterest link cloning will now use your authenticated Pinterest session.",
+            parse_mode="HTML",
+            reply_markup=await autopilot_keyboard(),
+        )
+    except Exception as exc:
+        await message.answer(f"❌ Failed to save cookies: {str(exc)[:300]}")
 
 
 async def autopilot_background_loop():

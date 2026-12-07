@@ -6,3 +6,5 @@ psutil>=5.9.0
 nudenet>=3.4.0
 rembg>=2.0.59
 onnxruntime>=1.18.0
+pinterest-dl
+ddgs
