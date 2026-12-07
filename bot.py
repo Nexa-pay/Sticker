@@ -92,6 +92,7 @@ WATERMARK_STYLE = os.getenv("WATERMARK_STYLE", "top_left").strip() or "top_left"
 TENOR_API_KEY = os.getenv("TENOR_API_KEY", "").strip()
 GIPHY_API_KEY = os.getenv("GIPHY_API_KEY", "").strip()
 PINTEREST_COOKIES_PATH = os.getenv("PINTEREST_COOKIES_PATH", "pinterest_cookies.json").strip() or "pinterest_cookies.json"
+DEFAULT_PINTEREST_BOARD = os.getenv("PINTEREST_BOARD_URL", "https://pin.it/7G3h2CxjA").strip()
 
 # NSFW Shield defaults (local AI via NudeNet + keyword filter + auto-ban on 3 strikes)
 NSFW_GUARD_ENABLED = os.getenv("NSFW_GUARD_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
@@ -167,7 +168,7 @@ FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
 
 # Cap concurrent FFmpeg jobs for 1.5 CPU / 6 GB RAM VPS
-VIDEO_SEMAPHORE = asyncio.Semaphore(3)
+VIDEO_SEMAPHORE = asyncio.Semaphore(4)
 DOWNLOAD_SEMAPHORE = asyncio.Semaphore(8)
 UPLOAD_SEMAPHORE = asyncio.Semaphore(6)
 ADD_CONCURRENCY = 6
@@ -917,6 +918,7 @@ async def convert_video(
     speed_fit: bool = True,
     wm_text: Optional[str] = None,
     wm_style: str = "top_left",
+    square_crop: bool = False,
 ) -> str:
     """Convert any video or GIF into a crisp Telegram VP9 WebM sticker or 100x100 custom emoji.
 
@@ -950,6 +952,14 @@ async def convert_video(
     sharpen_filter = "unsharp=3:3:0.5:3:3:0.0," if custom_emoji else ""
 
     def build_vf(fps: int) -> str:
+        if square_crop:
+            return (
+                f"{pts_filter}"
+                f"scale={target}:{target}:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop={target}:{target},"
+                f"{sharpen_filter}"
+                f"setsar=1,fps={fps},format=yuva420p"
+            )
         return (
             f"{pts_filter}"
             f"scale={target}:{target}:force_original_aspect_ratio=decrease:flags=lanczos,"
@@ -1450,6 +1460,7 @@ users_col = db["users"]
 settings_col = db["settings"]
 packs_col = db["packs"]
 autopilot_seen_col = db["autopilot_seen"]
+autopilot_boards_col = db["autopilot_boards"]
 
 # Runtime bot settings cache (backed by MongoDB)
 _BOT_CONFIG_CACHE: dict | None = None
@@ -1474,7 +1485,8 @@ async def get_bot_config() -> dict:
         "nsfw_guard": doc.get("nsfw_guard", NSFW_GUARD_ENABLED),
         "autopilot_enabled": doc.get("autopilot_enabled", True),
         "autopilot_hours": int(doc.get("autopilot_hours", 6)),
-        "autopilot_pack_size": int(doc.get("autopilot_pack_size", 35)),
+        "autopilot_pack_size": int(doc.get("autopilot_pack_size", 40)),
+        "pinterest_board_url": doc.get("pinterest_board_url", DEFAULT_PINTEREST_BOARD),
     }
     _BOT_CONFIG_CACHE = cfg
     return cfg
@@ -1529,6 +1541,7 @@ class AdminStates(StatesGroup):
     waiting_for_wm_text = State()
     waiting_for_ap_theme = State()
     waiting_for_pin_cookies = State()
+    waiting_for_pin_board = State()
     waiting_for_broadcast = State()
 
 
@@ -4922,14 +4935,14 @@ AUTOPILOT_THEMES = [
     ("Cute Couple Aesthetic", "mixed", "cute couple romantic hug", "💖"),
     ("Bike & Travel Couple", "mixed", "couple bike sunset aesthetic", "🏍️"),
     ("Shinchan & Cartoons", "mixed", "shinchan cute aesthetic", "✨"),
-    ("Ghibli Cozy Art", "mixed", "studio ghibli cozy aesthetic", "🌿"),
+    ("Ghibli Cozy Art", "pinterest", "studio ghibli cozy aesthetic art", "🌿"),
     ("Anime Couple Love", "mixed", "anime cute couple romantic", "💕"),
     ("Desi Cat Memes", "mixed", "funny cute cat meme", "🐱"),
     ("Cute Cats & Kittens", "mixed", "cute cat kitten", "🐾"),
     ("Cute Puppies & Pets", "mixed", "cute puppy dog", "🐶"),
     ("Aesthetic Quotes", "pinterest", "aesthetic life quote wallpaper", "🌸"),
     ("Wedding & Traditional", "pinterest", "indian wedding couple aesthetic art", "💍"),
-    ("Aesthetic Vibes", "mixed", "aesthetic cozy sunset vibe", "🌷"),
+    ("Aesthetic Vibes", "pinterest", "aesthetic cozy sunset vibe", "🌷"),
     ("Cricket Attitude", "mixed", "cricket celebration attitude", "🏏"),
     ("Wholesome Love", "mixed", "cute heart love hug", "❤️"),
     ("Anime Hugs & Smiles", "mixed", "anime hug smile", "🤗"),
@@ -4939,8 +4952,8 @@ AUTOPILOT_THEMES = [
     ("Girls Dance Aesthetic", "mixed", "cute girl dancing aesthetic", "💃"),
     ("Boys Aesthetic Vid", "mixed", "aesthetic boy cool vibe", "🕺"),
     ("K-Pop Dance Cute", "mixed", "kpop girl cute dance", "🎶"),
-    ("Girls Aesthetic PFP", "mixed", "cute girl aesthetic portrait", "🎀"),
-    ("Boys Aesthetic PFP", "mixed", "aesthetic boy portrait moody", "🖤"),
+    ("Girls Aesthetic PFP", "pinterest", "cute girl aesthetic portrait pfp", "🎀"),
+    ("Boys Aesthetic PFP", "pinterest", "aesthetic boy portrait moody pfp", "🖤"),
 ]
 
 async def get_all_autopilot_themes() -> list[tuple[str, str, str, str]]:
@@ -5137,18 +5150,35 @@ def _pinterest_dl_search_sync(query: str, limit: int = 60) -> list[dict]:
         return []
 
 
-def _pinterest_dl_scrape_url_sync(url: str, limit: int = 50) -> list[dict]:
-    """Scrape a Pinterest board or pin URL (including related pins) via pinterest-dl."""
+def _resolve_short_url_sync(url: str) -> str:
+    """Resolve pin.it short links to their full pinterest.com board/pin URL."""
+    if "pin.it/" not in (url or "").lower():
+        return url
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            return resp.geturl() or url
+    except Exception:
+        return url
+
+
+def _pinterest_dl_scrape_url_sync(url: str, limit: int = 80) -> list[dict]:
+    """Scrape a Pinterest board or pin URL (resolving pin.it automatically) via pinterest-dl."""
     client = _make_pinterest_client()
     if client is None:
         return []
+    resolved = _resolve_short_url_sync(url)
     try:
-        items = client.scrape(url=url, num=limit)
-        out = _extract_pdl_items(items, "Pinterest")
-        logger.info("pinterest-dl scrape %s -> %d items", url[:60], len(out))
+        items = client.scrape(url=resolved, num=limit)
+        out = _extract_pdl_items(items, "My Pinterest")
+        logger.info("pinterest-dl scrape %s -> %d items", resolved[:70], len(out))
         return out
     except Exception as exc:
-        logger.warning("pinterest-dl scrape failed for %s: %s", url[:60], exc)
+        logger.warning("pinterest-dl scrape failed for %s: %s", resolved[:70], exc)
         return []
 
 
@@ -5245,17 +5275,22 @@ async def autopilot_keyboard():
     cfg = await get_bot_config()
     on = cfg.get("autopilot_enabled", True)
     hrs = int(cfg.get("autopilot_hours", 6))
-    psz = int(cfg.get("autopilot_pack_size", 35))
+    psz = int(cfg.get("autopilot_pack_size", 40))
+    bcount = await autopilot_boards_col.count_documents({})
     return InlineKeyboardMarkup(inline_keyboard=[
         [make_button(f"🤖 Autopilot: {'ON ✅' if on else 'OFF ❌'}", "ap_toggle", STYLE_SUCCESS if on else STYLE_DANGER)],
         [
             make_button(f"⏱ Every {hrs}h", "ap_interval", STYLE_PRIMARY),
             make_button(f"📦 Size: {psz} stickers", "ap_packsize", STYLE_PRIMARY),
         ],
-        [make_button("⚡ Run Next Category Now", "ap_run_now", STYLE_SUCCESS)],
         [
-            make_button("🗂 Pick Category", "ap_pick_cat", STYLE_PRIMARY),
-            make_button("➕ Add Category", "ap_add_cat", STYLE_PRIMARY),
+            make_button(f"📌 My Boards ({bcount})", "ap_boards_list", STYLE_SUCCESS),
+            make_button("➕ Add Board", "ap_set_board", STYLE_SUCCESS),
+        ],
+        [make_button("⚡ Run Next Saved Board / Category", "ap_run_now", STYLE_PRIMARY)],
+        [
+            make_button("🗂 Built-in Categories", "ap_pick_cat", STYLE_PRIMARY),
+            make_button("➕ Add Search Cat", "ap_add_cat", STYLE_PRIMARY),
         ],
         [make_button(f"🍪 Pinterest Cookies: {'Loaded ✅' if _load_pinterest_cookies() else 'Not Set ❌'}", "ap_cookies", STYLE_SUCCESS if _load_pinterest_cookies() else STYLE_DANGER)],
         [make_button("⬅️ Back to Settings", "admin_settings_menu", STYLE_PRIMARY)],
@@ -5288,26 +5323,75 @@ async def _send_autopilot_menu(message: types.Message):
     )
 
 
-async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | None = None) -> tuple[bool, str]:
-    """Fetch 60+ fresh Pinterest/Reddit/GIF items, verify safety (zero NSFW/abuse/harm),
-    stamp universal watermark, and build a 30+ sticker pack in parallel."""
+async def run_autopilot_once(
+    manual_trigger: bool = False,
+    forced_index: int | None = None,
+    status_msg: types.Message | None = None,
+    board_url: str | None = None,
+    board_title: str | None = None,
+) -> tuple[bool, str]:
+    """Fetch fresh Pinterest/Board/Reddit/GIF items with LIVE progress bar, verify safety,
+    stamp universal watermark, and build a crisp 30-50 sticker pack."""
     global _AUTOPILOT_RUNNING
     if _AUTOPILOT_RUNNING:
         return False, "Autopilot is already building a pack right now."
     _AUTOPILOT_RUNNING = True
     temp_dir = tempfile.mkdtemp(prefix="elite_creator_")
+    started_at = time.time()
+    last_edit = 0.0
+
+    async def _update_status(text: str, force: bool = False):
+        nonlocal last_edit
+        if status_msg is None:
+            return
+        now_t = time.time()
+        if not force and (now_t - last_edit) < 2.0:
+            return
+        last_edit = now_t
+        try:
+            await status_msg.edit_text(text, parse_mode="HTML")
+        except TelegramBadRequest:
+            pass
+
     try:
         cfg = await get_bot_config()
         target_count = max(30, min(60, int(cfg.get("autopilot_pack_size", 35))))
         meta = await settings_col.find_one({"_id": "autopilot_meta"}) or {}
         all_themes = await get_all_autopilot_themes()
-        theme_idx = (forced_index if forced_index is not None else int(meta.get("theme_idx", 0))) % len(all_themes)
-        theme_name, mode, query, emoji_char = all_themes[theme_idx]
         pack_num = int(meta.get("packs_created", 0)) + 1
 
+        saved_boards = await autopilot_boards_col.find({}).sort("created_at", 1).to_list(length=100)
+        used_saved_board = False
+        if board_url:
+            theme_name = (board_title or "My Pinterest Picks").strip()
+            mode = "board"
+            query = board_url
+            emoji_char = "✨"
+            theme_idx = int(meta.get("theme_idx", 0)) % len(all_themes)
+        elif forced_index is None and saved_boards:
+            # Automatically rotate ONLY through your curated Pinterest boards!
+            b_idx = int(meta.get("board_idx", 0)) % len(saved_boards)
+            b_doc = saved_boards[b_idx]
+            theme_name = b_doc.get("name") or "My Pinterest"
+            mode = "board"
+            query = b_doc["url"]
+            emoji_char = b_doc.get("emoji") or "✨"
+            theme_idx = int(meta.get("theme_idx", 0)) % len(all_themes)
+            used_saved_board = True
+        else:
+            theme_idx = (forced_index if forced_index is not None else int(meta.get("theme_idx", 0))) % len(all_themes)
+            theme_name, mode, query, emoji_char = all_themes[theme_idx]
+
+        await _update_status(
+            f"🔎 <b>Fetching {html.escape(theme_name)}</b> ({mode})...\n"
+            f"Target: <b>{target_count}</b> stickers",
+            force=True,
+        )
+
         candidates: list[dict] = []
-        if mode == "mixed":
-            # Fetch BOTH animated GIFs (video stickers) AND Pinterest pins (static stickers) and interleave them!
+        if mode == "board":
+            candidates = await asyncio.to_thread(_pinterest_dl_scrape_url_sync, query, max(220, target_count * 4))
+        elif mode == "mixed":
             gifs, pins = await asyncio.gather(
                 search_gifs_api(query, limit=target_count),
                 fetch_pinterest_images(query, limit=target_count + 20),
@@ -5332,9 +5416,8 @@ async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | N
                 candidates.extend(await fetch_pinterest_images(query, limit=target_count + 15))
 
         if not candidates:
-            return False, f"No media returned for theme '{theme_name}' ({mode})."
+            return False, f"No media returned for '{theme_name}' ({mode}). Check Pinterest cookies or try another category."
 
-        # Filter keywords & already-seen URLs upfront
         fresh_candidates: list[dict] = []
         seen_local: set[str] = set()
         for item in candidates:
@@ -5348,14 +5431,34 @@ async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | N
             seen_local.add(murl)
             fresh_candidates.append(item)
 
+        if not fresh_candidates:
+            return False, f"All {len(candidates)} pins from '{theme_name}' were already used in earlier packs!"
+
         wm_text = cfg.get("watermark_text", WATERMARK_TEXT) if cfg.get("watermark_enabled", True) else None
         wm_style = cfg.get("watermark_style", WATERMARK_STYLE)
 
         prepared_stickers: list[InputSticker] = []
         used_urls: list[str] = []
-        ap_sem = asyncio.Semaphore(6)
+        vid_ready = 0
+        img_ready = 0
+        skipped = 0
+        ap_sem = asyncio.Semaphore(8)
+
+        async def _report_prep(force: bool = False):
+            elapsed = int(time.time() - started_at)
+            await _update_status(
+                f"🤖 <b>BUILDING: {html.escape(theme_name)}</b>\n\n"
+                f"{progress_bar(len(prepared_stickers), target_count)}\n\n"
+                f"✅ Ready: <b>{len(prepared_stickers)}/{target_count}</b> (🖼 {img_ready} | 🎬 {vid_ready})\n"
+                f"🔎 Fresh pool: {len(fresh_candidates)} | ⏭ Skipped: {skipped}\n"
+                f"⏱ Elapsed: {elapsed}s",
+                force=force,
+            )
+
+        await _report_prep(force=True)
 
         async def _process_candidate(idx: int, item: dict):
+            nonlocal vid_ready, img_ready, skipped
             if len(prepared_stickers) >= target_count:
                 return
             murl = item["url"]
@@ -5368,23 +5471,26 @@ async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | N
                 try:
                     await _download_url_to_file(murl, local_p)
                     if os.path.getsize(local_p) < 2048:
+                        skipped += 1
                         return
                     if cfg.get("nsfw_guard", True):
                         flagged, reason = await is_media_nsfw(local_p, temp_dir)
                         if flagged:
-                            logger.info("Autopilot skipped unsafe media (%s)", reason)
+                            skipped += 1
                             await autopilot_seen_col.update_one(
                                 {"url": murl}, {"$set": {"url": murl, "blocked": True, "ts": int(time.time())}}, upsert=True
                             )
                             return
                     if kind == "video":
-                        out_p = await convert_video(local_p, temp_dir, custom_emoji=False, wm_text=wm_text, wm_style=wm_style)
+                        out_p = await convert_video(
+                            local_p, temp_dir, custom_emoji=False, wm_text=wm_text, wm_style=wm_style, square_crop=True
+                        )
                         fmt = StickerFormat.VIDEO
                     else:
-                        # Skip tiny icons or ultra-wide website banners (e.g., blog headers / top-10 lists)
                         with Image.open(local_p) as _chk:
                             cw, ch = _chk.size
                         if min(cw, ch) < 220 or (cw / max(ch, 1)) > 1.85:
+                            skipped += 1
                             return
                         rounded_p = await asyncio.to_thread(apply_photo_effect, local_p, temp_dir, "rounded", False)
                         out_p = await asyncio.to_thread(convert_image, rounded_p, temp_dir, False, wm_text, wm_style)
@@ -5401,18 +5507,29 @@ async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | N
                             InputSticker(sticker=uploaded.file_id, format=fmt, emoji_list=[emoji_char])
                         )
                         used_urls.append(murl)
+                        if kind == "video":
+                            vid_ready += 1
+                        else:
+                            img_ready += 1
+                        await _report_prep()
                 except Exception as exc:
+                    skipped += 1
                     logger.debug("Autopilot item skipped (%s): %s", murl[:40], exc)
 
-        # Process in waves of 20 until we hit target_count (30+)
-        for w_start in range(0, len(fresh_candidates), 20):
+        for w_start in range(0, len(fresh_candidates), 24):
             if len(prepared_stickers) >= target_count:
                 break
-            wave = fresh_candidates[w_start:w_start + 20]
+            wave = fresh_candidates[w_start:w_start + 24]
             await asyncio.gather(*(_process_candidate(w_start + i, it) for i, it in enumerate(wave)))
 
-        if len(prepared_stickers) < 10:
-            return False, f"Only {len(prepared_stickers)} safe fresh items found for '{theme_name}'. Try another category or tap Run again."
+        if len(prepared_stickers) < 5:
+            return False, f"Only {len(prepared_stickers)} safe fresh items found for '{theme_name}'. Try another category or upload fresh cookies."
+
+        await _update_status(
+            f"🚀 <b>PUBLISHING PACK: {html.escape(theme_name)}</b>\n\n"
+            f"Uploading {len(prepared_stickers)} stickers to Telegram...",
+            force=True,
+        )
 
         bot_info = await tg_call(bot.get_me)
         base_title = f"{theme_name} #{pack_num}"
@@ -5440,16 +5557,23 @@ async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | N
         if not pack_name:
             return False, "Could not allocate a free pack name."
 
-        # Add remaining stickers (21..35+) concurrently
+        added_tg = len(first_batch)
         if rest_batch:
             add_sem = asyncio.Semaphore(ADD_CONCURRENCY)
 
             async def _ap_add(inp: InputSticker):
+                nonlocal added_tg
                 async with add_sem:
                     try:
                         await tg_call(lambda s=inp: bot.add_sticker_to_set(
                             user_id=OWNER_ID, name=pack_name, sticker=s
                         ))
+                        added_tg += 1
+                        await _update_status(
+                            f"🚀 <b>PUBLISHING PACK: {html.escape(theme_name)}</b>\n\n"
+                            f"{progress_bar(added_tg, len(prepared_stickers))}\n\n"
+                            f"✅ Added to Telegram: <b>{added_tg}/{len(prepared_stickers)}</b>"
+                        )
                     except Exception as exc:
                         logger.warning("Autopilot add_sticker failed: %s", exc)
 
@@ -5465,9 +5589,11 @@ async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | N
             {"$set": {"name": pack_name, "title": full_title, "user_id": OWNER_ID, "sticker_type": "regular", "count": len(real.stickers), "autopilot": True, "updated_at": now}, "$setOnInsert": {"created_at": now}},
             upsert=True,
         )
+        next_idx = theme_idx if (board_url or used_saved_board) else (theme_idx + 1) % len(all_themes)
+        next_b_idx = (int(meta.get("board_idx", 0)) + 1) % max(len(saved_boards), 1) if used_saved_board else int(meta.get("board_idx", 0))
         await settings_col.update_one(
             {"_id": "autopilot_meta"},
-            {"$set": {"theme_idx": (theme_idx + 1) % len(all_themes), "packs_created": pack_num, "last_title": full_title, "last_run": now}},
+            {"$set": {"theme_idx": next_idx, "board_idx": next_b_idx, "packs_created": pack_num, "last_title": full_title, "last_run": now}},
             upsert=True,
         )
 
@@ -5475,6 +5601,7 @@ async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | N
             asyncio.create_task(add_to_collection(random.choice(real.stickers), "regular"))
             asyncio.create_task(post_to_channel(real.stickers, pack_name, full_title, "regular"))
 
+        elapsed = max(1, int(time.time() - started_at))
         url = pack_url_for(pack_name, "regular")
         if not manual_trigger:
             try:
@@ -5482,14 +5609,18 @@ async def run_autopilot_once(manual_trigger: bool = False, forced_index: int | N
                     OWNER_ID,
                     f"🤖 <b>Autopilot Created a Pack!</b>\n\n"
                     f"📦 <b>{html.escape(full_title)}</b> ({mode})\n"
-                    f"📊 Stickers: <b>{len(real.stickers)}</b> (Watermarked &amp; Safety-Verified)\n"
+                    f"📊 Stickers: <b>{len(real.stickers)}</b> (🖼 {img_ready} | 🎬 {vid_ready}) in {elapsed}s\n"
                     f"🔗 {url}",
                     parse_mode="HTML",
                     disable_web_page_preview=True,
                 )
             except Exception:
                 pass
-        return True, f"🎉 Created <b>{html.escape(full_title)}</b> ({len(real.stickers)} stickers)!\n🔗 {url}"
+        return True, (
+            f"🎉 Created <b>{html.escape(full_title)}</b>!\n"
+            f"📊 Stickers: <b>{len(real.stickers)}</b> (🖼 {img_ready} | 🎬 {vid_ready}) | ⏱ {elapsed}s\n"
+            f"🔗 {url}"
+        )
     except Exception as exc:
         logger.exception("Autopilot run failed")
         return False, f"Autopilot error: {str(exc)[:300]}"
@@ -5523,7 +5654,7 @@ async def autopilot_callbacks(callback: types.CallbackQuery, state: FSMContext):
             pass
         await callback.answer(f"⏱ Interval set to every {nxt} hours!")
     elif action == "packsize":
-        sizes = [30, 35, 45, 50]
+        sizes = [30, 40, 50]
         cur = int(cfg.get("autopilot_pack_size", 35))
         nxt = sizes[(sizes.index(cur) + 1) % len(sizes)] if cur in sizes else 35
         await update_bot_config(autopilot_pack_size=nxt)
@@ -5532,10 +5663,79 @@ async def autopilot_callbacks(callback: types.CallbackQuery, state: FSMContext):
         except TelegramBadRequest:
             pass
         await callback.answer(f"📦 Autopilot pack size set to {nxt} stickers!")
+    elif action == "run_board":
+        burl = cfg.get("pinterest_board_url") or DEFAULT_PINTEREST_BOARD
+        await callback.answer("📌 Syncing your Pinterest board...")
+        wait_m = await callback.message.answer(f"📌 Syncing your Pinterest board ({html.escape(burl)})...", parse_mode="HTML")
+        ok, msg = await run_autopilot_once(manual_trigger=True, status_msg=wait_m, board_url=burl)
+        await wait_m.edit_text(msg, parse_mode="HTML", disable_web_page_preview=True)
+    elif action == "boards_list":
+        boards = await autopilot_boards_col.find({}).sort("created_at", 1).to_list(length=50)
+        if not boards:
+            await callback.message.answer(
+                "📌 <b>No Pinterest Boards Added Yet</b>\n\n"
+                "Tap <b>➕ Add Board</b> and send:\n"
+                "<code>Category Name | https://pin.it/...</code>\n\n"
+                "Once you add boards, Autopilot will pull <b>40 fresh unique stickers</b> strictly from your boards with zero duplicates!",
+                parse_mode="HTML",
+                reply_markup=await autopilot_keyboard(),
+            )
+            await callback.answer()
+            return
+        rows = []
+        for b in boards:
+            bid = str(b["_id"])
+            rows.append([
+                make_button(f"⚡ {b['name'][:22]}", f"ap_bbuild:{bid}", STYLE_SUCCESS),
+                make_button("🗑", f"ap_bdel:{bid}", STYLE_DANGER),
+            ])
+        rows.append([make_button("➕ Add Another Board", "ap_set_board", STYLE_PRIMARY)])
+        rows.append([make_button("⬅️ Back", "cfg_autopilot_menu", STYLE_PRIMARY)])
+        await callback.message.answer(
+            f"📌 <b>Your Curated Pinterest Boards ({len(boards)})</b>\n\n"
+            "Tap any board to build a <b>40-sticker pack</b> right now (never repeats the same image twice):",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        await callback.answer()
+    elif action.startswith("bbuild:"):
+        from bson import ObjectId
+        bid = action.split(":", 1)[1]
+        bdoc = await autopilot_boards_col.find_one({"_id": ObjectId(bid)})
+        if not bdoc:
+            await callback.answer("Board not found.", show_alert=True)
+            return
+        await callback.answer(f"📌 Building {bdoc['name']}...")
+        wait_m = await callback.message.answer(
+            f"📌 Building <b>{html.escape(bdoc['name'])}</b> from your Pinterest board...", parse_mode="HTML"
+        )
+        ok, msg = await run_autopilot_once(
+            manual_trigger=True, status_msg=wait_m, board_url=bdoc["url"], board_title=bdoc["name"]
+        )
+        await wait_m.edit_text(msg, parse_mode="HTML", disable_web_page_preview=True)
+    elif action.startswith("bdel:"):
+        from bson import ObjectId
+        bid = action.split(":", 1)[1]
+        await autopilot_boards_col.delete_one({"_id": ObjectId(bid)})
+        await callback.answer("🗑 Board removed!", show_alert=True)
+        await _send_autopilot_menu(callback.message)
+    elif action == "set_board":
+        await state.set_state(AdminStates.waiting_for_pin_board)
+        await callback.message.answer(
+            "➕ <b>Add a Curated Pinterest Board</b>\n\n"
+            "Send in this format:\n"
+            "<code>Category Name | https://pin.it/...</code>\n\n"
+            "Example:\n"
+            "<code>Cute Babies | https://pin.it/7G3h2CxjA</code>\n\n"
+            "You can add as many boards as you want—Autopilot will take <b>40 fresh unique images</b> per pack and never pack the same image twice!",
+            parse_mode="HTML",
+            reply_markup=cancel_keyboard(),
+        )
+        await callback.answer()
     elif action == "run_now":
         await callback.answer("🚀 Starting Autopilot pack...")
         wait_m = await callback.message.answer("🤖 Autopilot is fetching from Pinterest/Reddit/GIFs, safety-scanning, watermarking & building your pack...")
-        ok, msg = await run_autopilot_once(manual_trigger=True)
+        ok, msg = await run_autopilot_once(manual_trigger=True, status_msg=wait_m)
         await wait_m.edit_text(msg, parse_mode="HTML", disable_web_page_preview=True)
     elif action == "pick_cat":
         all_themes = await get_all_autopilot_themes()
@@ -5561,7 +5761,7 @@ async def autopilot_callbacks(callback: types.CallbackQuery, state: FSMContext):
         tname = all_themes[cat_idx % len(all_themes)][0]
         await callback.answer(f"🚀 Building {tname}...")
         wait_m = await callback.message.answer(f"🤖 Building <b>{html.escape(tname)}</b> pack (safety-scanned + watermarked)...", parse_mode="HTML")
-        ok, msg = await run_autopilot_once(manual_trigger=True, forced_index=cat_idx)
+        ok, msg = await run_autopilot_once(manual_trigger=True, forced_index=cat_idx, status_msg=wait_m)
         await wait_m.edit_text(msg, parse_mode="HTML", disable_web_page_preview=True)
     elif action == "cookies":
         await state.set_state(AdminStates.waiting_for_pin_cookies)
@@ -5643,6 +5843,43 @@ async def handle_upload_pin_cookies(message: types.Message, state: FSMContext):
         )
     except Exception as exc:
         await message.answer(f"❌ Failed to save cookies: {str(exc)[:300]}")
+
+
+@dp.message(AdminStates.waiting_for_pin_board, F.text)
+async def handle_set_pin_board(message: types.Message, state: FSMContext):
+    if message.from_user.id != OWNER_ID:
+        await state.clear()
+        return
+    raw_txt = message.text.strip()
+    if "|" in raw_txt:
+        bname, burl = [p.strip() for p in raw_txt.split("|", 1)]
+    else:
+        bname, burl = "My Pinterest", raw_txt
+    m = re.search(r"https?://(?:[a-z0-9-]+\.)?(?:pinterest\.[a-z.]+|pin\.it)/\S+", burl, re.IGNORECASE)
+    if not m:
+        await message.answer(
+            "❌ Send in format: <code>Category Name | https://pin.it/...</code>",
+            parse_mode="HTML",
+        )
+        return
+    clean_url = m.group(0).strip()
+    bname = strip_brand(bname)[:32] or "My Pinterest"
+    await autopilot_boards_col.insert_one({
+        "name": bname,
+        "url": clean_url,
+        "emoji": "✨",
+        "created_at": int(time.time()),
+    })
+    await update_bot_config(pinterest_board_url=clean_url)
+    await state.clear()
+    total_b = await autopilot_boards_col.count_documents({})
+    await message.answer(
+        f"✅ Added board <b>{html.escape(bname)}</b>!\n"
+        f"🔗 <code>{html.escape(clean_url)}</code>\n"
+        f"📌 Total saved boards: <b>{total_b}</b>",
+        parse_mode="HTML",
+        reply_markup=await autopilot_keyboard(),
+    )
 
 
 async def autopilot_background_loop():
