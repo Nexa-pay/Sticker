@@ -8,3 +8,4 @@ rembg>=2.0.59
 onnxruntime>=1.18.0
 pinterest-dl
 ddgs
+yt-dlp

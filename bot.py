@@ -4315,8 +4315,49 @@ async def search_gifs_api(query: str, limit: int = 12) -> list[dict]:
 
 
 async def _download_url_to_file(url: str, dest: str) -> str:
+    """Download direct media URL or grab the first 3.5s of an HLS (.m3u8) video stream via FFmpeg/yt-dlp."""
+    if ".m3u8" in url.lower():
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                "-user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "-i", url,
+                "-t", "3.5",
+                "-c:v", "libx264", "-preset", "ultrafast", "-an",
+                "-movflags", "+faststart",
+                dest,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=45)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+            if os.path.isfile(dest) and os.path.getsize(dest) > 2048:
+                return dest
+        ytdlp_bin = shutil.which("yt-dlp")
+        if ytdlp_bin:
+            proc = await asyncio.create_subprocess_exec(
+                ytdlp_bin, "-q", "--no-warnings",
+                "-f", "best[ext=mp4]/best",
+                "-o", dest, url,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=45)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+            if os.path.isfile(dest) and os.path.getsize(dest) > 2048:
+                return dest
+        raise ValueError("Could not fetch HLS (.m3u8) video stream.")
+
     timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         async with session.get(url) as resp:
             if resp.status != 200:
                 raise ValueError(f"Download failed (HTTP {resp.status})")
@@ -5113,25 +5154,63 @@ def _make_pinterest_client():
     return client
 
 
+def _find_video_url_in_obj(obj) -> str | None:
+    """Recursively inspect a PinterestMedia object / dict for any .m3u8 or .mp4 video stream URL."""
+    if obj is None:
+        return None
+    if isinstance(obj, str):
+        low = obj.lower()
+        if any(k in low for k in (".m3u8", ".mp4", "/videos/")):
+            return obj
+        return None
+    if isinstance(obj, dict):
+        # Prefer mp4 over m3u8 if both exist
+        mp4_cand = None
+        m3u8_cand = None
+        for k, v in obj.items():
+            found = _find_video_url_in_obj(v)
+            if found:
+                if ".mp4" in found.lower():
+                    mp4_cand = mp4_cand or found
+                else:
+                    m3u8_cand = m3u8_cand or found
+        return mp4_cand or m3u8_cand
+    if isinstance(obj, (list, tuple)):
+        for v in obj:
+            found = _find_video_url_in_obj(v)
+            if found:
+                return found
+        return None
+    # Object attributes (PinterestMedia, MediaStream, etc.)
+    for attr in ("video_url", "media_stream", "video", "url", "streams"):
+        if hasattr(obj, attr):
+            found = _find_video_url_in_obj(getattr(obj, attr))
+            if found:
+                return found
+    if hasattr(obj, "to_dict"):
+        try:
+            return _find_video_url_in_obj(obj.to_dict())
+        except Exception:
+            pass
+    return None
+
+
 def _extract_pdl_items(items, fallback_title: str) -> list[dict]:
     out: list[dict] = []
     for it in items or []:
-        u = None
-        kind = "static"
-        # Check for video stream first if available
-        ms = getattr(it, "media_stream", None)
-        if ms and getattr(ms, "video", None):
-            vobj = ms.video
-            vurl = getattr(vobj, "url", None) if not isinstance(vobj, str) else vobj
-            if vurl and ".mp4" in str(vurl).lower():
-                u = str(vurl)
-                kind = "video"
-        if not u:
+        vurl = _find_video_url_in_obj(it)
+        if vurl:
+            u = str(vurl)
+            kind = "video"
+        else:
             u = getattr(it, "src", None) or (it.get("src") if isinstance(it, dict) else None)
+            kind = "static"
         if not u or _is_junk_image_url(str(u)):
             continue
         title = getattr(it, "alt", None) or (it.get("alt") if isinstance(it, dict) else None) or fallback_title
-        out.append({"url": str(u), "title": str(title), "kind": kind})
+        pin_id = getattr(it, "id", None) or (it.get("id") if isinstance(it, dict) else None)
+        origin = getattr(it, "origin", None) or (f"https://www.pinterest.com/pin/{pin_id}/" if pin_id else "")
+        out.append({"url": str(u), "title": str(title), "kind": kind, "origin": str(origin)})
     return out
 
 
@@ -5141,9 +5220,15 @@ def _pinterest_dl_search_sync(query: str, limit: int = 60) -> list[dict]:
     if client is None:
         return []
     try:
-        items = client.search(query=query, num=limit)
+        import inspect
+        sig = inspect.signature(client.search)
+        kw = {"query": query, "num": limit}
+        if "download_streams" in sig.parameters:
+            kw["download_streams"] = True
+        items = client.search(**kw)
         out = _extract_pdl_items(items, query)
-        logger.info("pinterest-dl search %r -> %d items (cookies=%s)", query, len(out), bool(_load_pinterest_cookies()))
+        v_cnt = sum(1 for x in out if x["kind"] == "video")
+        logger.info("pinterest-dl search %r -> %d items (%d video, cookies=%s)", query, len(out), v_cnt, bool(_load_pinterest_cookies()))
         return out
     except Exception as exc:
         logger.warning("pinterest-dl search failed for %r: %s", query, exc)
@@ -5167,15 +5252,21 @@ def _resolve_short_url_sync(url: str) -> str:
 
 
 def _pinterest_dl_scrape_url_sync(url: str, limit: int = 80) -> list[dict]:
-    """Scrape a Pinterest board or pin URL (resolving pin.it automatically) via pinterest-dl."""
+    """Scrape a Pinterest board or pin URL (BOTH static images AND HLS/MP4 videos!) via pinterest-dl."""
     client = _make_pinterest_client()
     if client is None:
         return []
     resolved = _resolve_short_url_sync(url)
     try:
-        items = client.scrape(url=resolved, num=limit)
+        import inspect
+        sig = inspect.signature(client.scrape)
+        kw = {"url": resolved, "num": limit}
+        if "download_streams" in sig.parameters:
+            kw["download_streams"] = True
+        items = client.scrape(**kw)
         out = _extract_pdl_items(items, "My Pinterest")
-        logger.info("pinterest-dl scrape %s -> %d items", resolved[:70], len(out))
+        v_cnt = sum(1 for x in out if x["kind"] == "video")
+        logger.info("pinterest-dl scrape %s -> %d items (%d video)", resolved[:70], len(out), v_cnt)
         return out
     except Exception as exc:
         logger.warning("pinterest-dl scrape failed for %s: %s", resolved[:70], exc)
@@ -5463,7 +5554,7 @@ async def run_autopilot_once(
                 return
             murl = item["url"]
             kind = item.get("kind", "static")
-            ext = (".mp4" if ".mp4" in murl.lower() else ".gif") if kind == "video" else (".png" if ".png" in murl.lower() else ".jpg")
+            ext = (".mp4" if (".mp4" in murl.lower() or ".m3u8" in murl.lower()) else ".gif") if kind == "video" else (".png" if ".png" in murl.lower() else ".jpg")
             local_p = os.path.join(temp_dir, f"ap_{idx}_{time.time_ns()}{ext}")
             async with ap_sem:
                 if len(prepared_stickers) >= target_count:
